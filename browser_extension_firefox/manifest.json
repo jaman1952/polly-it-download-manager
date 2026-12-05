@@ -1,0 +1,57 @@
+{
+  "manifest_version": 2,
+  "name": "Polly IT Download Manager Integration",
+  "version": "2.1.0",
+  "description": "Integrate Mozilla Firefox, Waterfox & LibreWolf with Polly IT Download Manager for fast multi-threaded downloads and video grabbing.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "pollyit-dlm-self@pollyit.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "tabs",
+    "activeTab",
+    "storage",
+    "cookies",
+    "webRequest",
+    "webRequestBlocking",
+    "nativeMessaging",
+    "<all_urls>",
+    "http://127.0.0.1:45920/*"
+  ],
+  "icons": {
+    "128": "icon128.png"
+  },
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_icon": "icon128.png",
+    "default_title": "Polly IT Download Manager"
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "web_accessible_resources": [
+    "blob_hook.js",
+    "page_bridge.js"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["main_world_injector.js"],
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+# Python cache & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Build & release outputs
+build/
+dist/
+dist_final/
+release/
+*.xpi
+bin/*.exe
+
+# Local user database, logs & temporary downloads
+data/
+*.db
+*.sqlite
+*.log
+*.stage
+*.part

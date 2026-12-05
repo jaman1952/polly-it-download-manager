@@ -1,0 +1,130 @@
+name: Build and Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Fetch QuickJS runtime for yt-dlp EJS
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "bin" | Out-Null
+          try {
+            Invoke-WebRequest -Uri "https://github.com/quickjs-ng/quickjs/releases/latest/download/qjs-windows-x86_64.exe" -OutFile "bin\qjs.exe" -UseBasicParsing
+          } catch {
+            Write-Warning "Could not fetch qjs-windows-x86_64.exe; skipping bundled JS runtime."
+          }
+
+      - name: Validate Python, JSON and Extension JS
+        shell: python
+        run: |
+          import json, os, py_compile, subprocess
+          for pyf in (
+              "app_config.py", "browser_bridge.py", "dialogs.py",
+              "dialogs_settings.py", "downloader.py", "grabber.py",
+              "icons.py", "main.py", "setup_wizard.py", "storage.py", "tray.py",
+          ):
+              py_compile.compile(pyf, doraise=True)
+          for mf in ("browser_extension/manifest.json", "browser_extension_firefox/manifest.json"):
+              with open(mf, "r", encoding="utf-8") as fh:
+                  json.load(fh)
+          if os.path.isfile("bin/qjs.exe"):
+              for jf in (
+                  "browser_extension/background.js",
+                  "browser_extension/blob_hook.js",
+                  "browser_extension/content.js",
+                  "browser_extension/page_bridge.js",
+                  "browser_extension_firefox/background.js",
+                  "browser_extension_firefox/blob_hook.js",
+                  "browser_extension_firefox/content.js",
+                  "browser_extension_firefox/main_world_injector.js",
+              ):
+                  p = subprocess.run(
+                      ["bin/qjs.exe", "--std", "-e", f"new Function(std.loadFile({json.dumps(jf)}));"],
+                      capture_output=True, text=True,
+                  )
+                  assert p.returncode == 0, f"JS syntax error in {jf}: {p.stderr}"
+
+      - name: Package Firefox extension (.xpi)
+        shell: python
+        run: |
+          import pathlib, shutil, zipfile
+          pathlib.Path("release").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("dist_final").mkdir(parents=True, exist_ok=True)
+          src = pathlib.Path("browser_extension_firefox")
+          out = pathlib.Path("release") / "pollyit_firefox.xpi"
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for p in sorted(src.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(src).as_posix())
+          shutil.copy2(out, pathlib.Path("dist_final") / "pollyit_firefox.xpi")
+
+      - name: Build Windows binaries and installer
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File build_release.ps1
+
+      - name: Upload build artifacts
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pollyit-unsigned-binaries
+          path: |
+            release/Polly_IT_Download_Manager_Setup.exe
+            release/PollyITDownloadManager.exe
+            release/pollyit_firefox.xpi
+
+      - name: Sign binaries with SignPath (when approved and enabled)
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'polly-it-download-manager' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release/signed
+
+      - name: Prepare final release assets
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "release\publish" | Out-Null
+          if (Test-Path "release\signed") {
+            Copy-Item "release\signed\*" "release\publish\" -Recurse -Force
+          } else {
+            Copy-Item "release\Polly_IT_Download_Manager_Setup.exe" "release\publish\" -Force
+            Copy-Item "release\PollyITDownloadManager.exe" "release\publish\" -Force
+          }
+          Copy-Item "release\pollyit_firefox.xpi" "release\publish\" -Force
+
+      - name: Publish GitHub Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/publish/*

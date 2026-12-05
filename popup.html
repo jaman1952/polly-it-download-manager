@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body {
+      width: 325px;
+      margin: 0;
+      padding: 0;
+      font-family: "Segoe UI", sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+      color: #ffffff;
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #4ade80;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 12px;
+      font-weight: 600;
+    }
+    .online { background: rgba(34, 197, 94, 0.22); color: #86efac; border: 1px solid rgba(74, 222, 128, 0.4); }
+    .offline { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); }
+    .body { padding: 12px 14px; }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 9px 11px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      font-weight: 500;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 8px 10px;
+      border: 1px solid #cbd5e1;
+      border-radius: 7px;
+      font-size: 12px;
+      margin-bottom: 8px;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: #16a34a; }
+    button {
+      width: 100%;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      margin-bottom: 7px;
+      transition: opacity 0.15s ease;
+    }
+    button:hover { opacity: 0.92; }
+    .btn-primary { background: linear-gradient(135deg, #16a34a 0%, #15803d 100%); color: #fff; }
+    .btn-secondary { background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%); color: #fff; }
+    .btn-outline { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; }
+    .active-box {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 8px 10px;
+      margin-top: 4px;
+      font-size: 11px;
+      display: none;
+    }
+    .active-hdr { font-weight: 700; color: #0f172a; margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .dl-item { margin-bottom: 6px; }
+    .dl-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #334155; font-weight: 500; }
+    .dl-meta { display: flex; justify-content: space-between; color: #64748b; font-size: 10px; margin-top: 2px; }
+    .bar-bg { height: 5px; background: #e2e8f0; border-radius: 3px; overflow: hidden; margin-top: 3px; }
+    .bar-fg { height: 100%; background: #16a34a; }
+    .msg { font-size: 11px; color: #475569; min-height: 15px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Polly IT Download Manager</div>
+    <span id="status" class="badge offline">Checking...</span>
+  </div>
+
+  <div class="body">
+    <div class="row">
+      <label for="autoIntercept">Intercept ALL browser downloads</label>
+      <input type="checkbox" id="autoIntercept" />
+    </div>
+    <div class="row">
+      <label for="firstPriority">1st Priority (override other downloaders)</label>
+      <input type="checkbox" id="firstPriority" />
+    </div>
+
+    <input type="text" id="urlInput" placeholder="Paste download or video URL..." />
+    <button class="btn-primary" id="sendBtn">⬇ Download with Polly IT</button>
+    <button class="btn-secondary" id="grabPageBtn">🌐 Grab All Links on Page</button>
+    <button class="btn-outline" id="showAppBtn">🪟 Open Download Manager Window</button>
+
+    <div class="active-box" id="activeBox">
+      <div class="active-hdr">
+        <span id="activeTitle">Active Downloads</span>
+        <span id="activeSpeed" style="color:#16a34a;"></span>
+      </div>
+      <div id="activeList"></div>
+    </div>
+
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

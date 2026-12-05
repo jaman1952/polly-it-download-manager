@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Polly IT Download Manager Integration",
+  "version": "2.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0MLtp5LlPtYtOpnQsSG1H2Su9vIy6WOyzf0UcqD/q7V1FAbMyC3Avdpb8JEe1+2Mtl74/m52hWmvPMiw7oHde6BPJM27jH+Xl2i1+VrjgdNslsHhw0lnlGvhu+oJ2J3uCBWIH2VMhfBl5t4D34TxHIgMeaeC29Y2mcO/RaUJq1H793C4nE7sVW325xRAzc0CGDkp4OQKQ/PKrP+XAUoPfwDakdsL6mq96hVPEpzxTrNsSdHnwsponq9yHR4ycIRTP+gaj94fJrlRI0HJRPp/q7lXtz9a4xfCKA9bcDKfmGht4hjAGiTcVwKL/JXhXnSEHhg4idD+hbQcttMRJk+/QIDAQAB",
+  "description": "Integrate Chrome/Edge/Brave with Polly IT Download Manager for fast multi-threaded downloads and video grabbing.",
+  "permissions": [
+    "downloads",
+    "contextMenus",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "storage",
+    "cookies",
+    "webRequest",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:45920/*",
+    "<all_urls>"
+  ],
+  "icons": {
+    "128": "icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_icon": "icon128.png",
+    "default_title": "Polly IT Download Manager"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["blob_hook.js"],
+      "world": "MAIN",
+      "all_frames": true,
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://*.youtube.com/*", "https://youtube.com/*"],
+      "js": ["page_bridge.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}

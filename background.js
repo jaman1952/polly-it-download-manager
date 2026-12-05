@@ -1,0 +1,1413 @@
+const BRIDGE_URL = "http://127.0.0.1:45920";
+const NATIVE_HOST = "com.pollyit.dlm";
+
+const DEFAULT_EXTENSIONS = new Set([
+  ".3gp", ".7z", ".aac", ".ace", ".aif", ".apk", ".appx", ".arj", ".asf", ".avi",
+  ".bin", ".bmp", ".bz2", ".cab", ".cer", ".crt", ".csv", ".deb", ".dmg", ".doc",
+  ".docx", ".dotx", ".epub", ".exe", ".flac", ".flv", ".gif", ".gz", ".gzip",
+  ".ico", ".img", ".iso", ".jar", ".json", ".key", ".lzh", ".m4a", ".m4v",
+  ".md5", ".mdb", ".mht", ".midi", ".mkv", ".mov", ".mp3", ".mp4", ".mpa",
+  ".mpe", ".mpeg", ".mpg", ".msi", ".msu", ".odp", ".ods", ".odt", ".ogg",
+  ".ogv", ".opus", ".otf", ".pdf", ".pem", ".pfx", ".plj", ".png", ".pps",
+  ".ppsx", ".ppt", ".pptx", ".psd", ".rar", ".rm", ".rmvb", ".rpm", ".rtf",
+  ".sea", ".sh", ".sit", ".sitx", ".sql", ".srt", ".svg", ".swf", ".tar",
+  ".tbz", ".tgz", ".tif", ".tiff", ".torrent", ".ts", ".ttf", ".txt", ".vhd",
+  ".vhdx", ".vob", ".vtt", ".wav", ".webm", ".webp", ".wma", ".wmv", ".woff",
+  ".woff2", ".xapk", ".xls", ".xlsx", ".xltx", ".xml", ".xz", ".z", ".zip", ".zst"
+]);
+
+let cachedConfig = {
+  intercept_all_downloads: true,
+  first_priority_capture: true,
+  force_download_key: "Alt",
+  prevent_download_key: "Ctrl",
+  panel_enabled: true
+};
+let lastConfigFetch = 0;
+let memAutoIntercept = true;
+let memFirstPriority = true;
+let memBridgeOnline = true;
+let memSoftwareInstalled = true;
+let lastNativeCheck = 0;
+let preventInterceptUntil = 0;
+const handledDownloadIds = new Set();
+const recentlySentUrls = new Map();
+const bgFormatCache = new Map();
+const streamsByTab = new Map();
+const mediaByTab = new Map();
+const _cookieSyncTs = new Map();
+const recentBlobCache = new Map();
+const recentBlobNames = new Map();
+
+function syncLocalPrefs() {
+  try {
+    chrome.storage.local.get(["autoIntercept", "firstPriority", "softwareInstalled", "bridgeCfgCache"], (res) => {
+      if (chrome.runtime.lastError || !res) return;
+      if (typeof res.softwareInstalled === "boolean") memSoftwareInstalled = res.softwareInstalled;
+      if (typeof res.autoIntercept === "boolean") memAutoIntercept = res.autoIntercept;
+      if (typeof res.firstPriority === "boolean") memFirstPriority = res.firstPriority;
+      if (res.bridgeCfgCache && typeof res.bridgeCfgCache === "object") {
+        cachedConfig = Object.assign({}, cachedConfig, res.bridgeCfgCache);
+      }
+    });
+  } catch {}
+}
+syncLocalPrefs();
+
+function ensureContextMenus() {
+  try {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      try {
+        chrome.contextMenus.create({
+          id: "polly-download-link",
+          title: "Download with Polly IT Download Manager",
+          contexts: ["link", "video", "audio", "image"]
+        });
+        chrome.contextMenus.create({
+          id: "polly-download-all",
+          title: "Download All Links on Page with Polly IT",
+          contexts: ["page"]
+        });
+      } catch {}
+    });
+  } catch {}
+}
+
+function broadcastExtensionState(active) {
+  try {
+    if (!chrome.tabs || !chrome.tabs.query) return;
+    chrome.tabs.query({}, (tabs) => {
+      if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+      tabs.forEach((t) => {
+        if (t && t.id >= 0) {
+          try {
+            chrome.tabs.sendMessage(t.id, { type: "POLLY_EXTENSION_STATE", active }, () => {
+              void chrome.runtime.lastError;
+            });
+          } catch {}
+        }
+      });
+    });
+  } catch {}
+}
+
+function applySoftwareInstalledState(isInstalled) {
+  const wasInstalled = memSoftwareInstalled;
+  memSoftwareInstalled = Boolean(isInstalled);
+  if (!isInstalled) {
+    memAutoIntercept = false;
+    memBridgeOnline = false;
+    try {
+      chrome.storage.local.set({ softwareInstalled: false });
+      chrome.contextMenus.removeAll(() => { void chrome.runtime.lastError; });
+      const extAct = chrome.action || chrome.browserAction;
+      if (extAct && extAct.setBadgeText) {
+        extAct.setBadgeText({ text: "OFF" });
+        if (extAct.setBadgeBackgroundColor) extAct.setBadgeBackgroundColor({ color: "#64748B" });
+      }
+    } catch {}
+    if (wasInstalled) broadcastExtensionState(false);
+  } else {
+    const extAct = chrome.action || chrome.browserAction;
+    if (!wasInstalled) {
+      memAutoIntercept = true;
+      memFirstPriority = true;
+      try {
+        chrome.storage.local.set({ softwareInstalled: true, autoIntercept: true, firstPriority: true });
+        ensureContextMenus();
+        if (extAct && extAct.setBadgeText) {
+          extAct.setBadgeText({ text: "" });
+        }
+      } catch {}
+      broadcastExtensionState(true);
+    } else {
+      try {
+        if (extAct && extAct.setBadgeText) {
+          extAct.setBadgeText({ text: "" });
+        }
+      } catch {}
+    }
+  }
+}
+
+function checkNativeHostInstalled() {
+  return new Promise((resolve) => {
+    try {
+      if (!chrome.runtime || typeof chrome.runtime.sendNativeMessage !== "function") {
+        resolve(null);
+        return;
+      }
+      chrome.runtime.sendNativeMessage(NATIVE_HOST, { action: "status" }, (resp) => {
+        if (chrome.runtime.lastError) {
+          const msg = (chrome.runtime.lastError.message || "").toLowerCase();
+          if (
+            msg.includes("not found") ||
+            msg.includes("forbidden") ||
+            msg.includes("does not exist") ||
+            msg.includes("cannot find")
+          ) {
+            resolve(false);
+          } else {
+            resolve(null);
+          }
+          return;
+        }
+        resolve(resp && resp.installed !== false ? true : false);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function verifyInstallationState(forceNative = false) {
+  try {
+    const r = await fetch(`${BRIDGE_URL}/api/ping`);
+    if (r.ok) {
+      let data = {};
+      try { data = await r.json(); } catch {}
+      if (data && (data.installed === false || data.status === "uninstalling")) {
+        applySoftwareInstalledState(false);
+        return false;
+      }
+      memBridgeOnline = true;
+      applySoftwareInstalledState(true);
+      return true;
+    }
+  } catch {}
+  memBridgeOnline = false;
+  if (forceNative || Date.now() - lastNativeCheck > 12000) {
+    lastNativeCheck = Date.now();
+    const nat = await checkNativeHostInstalled();
+    if (nat === false) {
+      applySoftwareInstalledState(false);
+      return false;
+    }
+    if (nat === true) {
+      applySoftwareInstalledState(true);
+      return true;
+    }
+  }
+  return memSoftwareInstalled;
+}
+
+try {
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    if (changes.softwareInstalled) memSoftwareInstalled = changes.softwareInstalled.newValue !== false;
+    if (changes.autoIntercept) memAutoIntercept = changes.autoIntercept.newValue !== false;
+    if (changes.firstPriority) memFirstPriority = changes.firstPriority.newValue !== false;
+  });
+} catch {}
+
+async function probeBridgeConfig() {
+  try {
+    const resp = await fetch(`${BRIDGE_URL}/api/config`);
+    if (resp.ok) {
+      const cfg = await resp.json();
+      if (cfg && cfg.installed === false) {
+        applySoftwareInstalledState(false);
+        return cachedConfig;
+      }
+      cachedConfig = Object.assign({}, cachedConfig, cfg);
+      lastConfigFetch = Date.now();
+      memBridgeOnline = true;
+      applySoftwareInstalledState(true);
+      try {
+        chrome.storage.local.set({ bridgeCfgCache: cachedConfig });
+      } catch {}
+      return cachedConfig;
+    }
+  } catch {}
+  await verifyInstallationState(false);
+  return cachedConfig;
+}
+verifyInstallationState(true);
+probeBridgeConfig();
+setInterval(() => {
+  verifyInstallationState(false);
+  if (Date.now() - lastConfigFetch > 8000) {
+    probeBridgeConfig();
+  }
+}, 10000);
+
+try {
+  if (chrome.runtime.onStartup) {
+    chrome.runtime.onStartup.addListener(() => {
+      verifyInstallationState(true);
+      probeBridgeConfig();
+    });
+  }
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => {
+      if (!memSoftwareInstalled) verifyInstallationState(true);
+    });
+  }
+} catch {}
+
+function stripRangeParams(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    u.searchParams.delete("range");
+    u.searchParams.delete("rn");
+    u.searchParams.delete("rbuf");
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+try {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (details) => {
+      if (details.tabId < 0 || !details.url) return;
+      try {
+        const u = new URL(details.url);
+        const itag = u.searchParams.get("itag");
+        if (!itag) return;
+        const mime = u.searchParams.get("mime") || "";
+        const clen = Number(u.searchParams.get("clen") || 0) || 0;
+        let map = streamsByTab.get(details.tabId);
+        if (!map) {
+          map = new Map();
+          streamsByTab.set(details.tabId, map);
+        }
+        map.set(itag, {
+          url: stripRangeParams(details.url),
+          mime,
+          clen,
+          ts: Date.now()
+        });
+      } catch {}
+    },
+    { urls: ["https://*.googlevideo.com/videoplayback*"] }
+  );
+
+  // Universal media sniffer across all websites (MP4, WebM, MOV, HLS .m3u8, DASH .mpd, Audio CDN)
+  if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
+    chrome.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        if (details.tabId < 0 || !details.url || !details.url.startsWith("http")) return;
+        if (details.method && details.method !== "GET") return;
+        try {
+          const u = new URL(details.url);
+          const host = u.hostname.toLowerCase();
+          if (host === "127.0.0.1" || host.endsWith(".googlevideo.com")) return;
+          const hdrs = details.responseHeaders || [];
+          let ctype = "";
+          let clen = 0;
+          let crTotal = 0;
+          for (const h of hdrs) {
+            const n = (h.name || "").toLowerCase();
+            if (n === "content-type") ctype = (h.value || "").split(";")[0].trim().toLowerCase();
+            else if (n === "content-length") clen = Number(h.value || 0) || 0;
+            else if (n === "content-range") {
+              const m = /\/(\d+)/.exec(h.value || "");
+              if (m && m[1]) crTotal = Number(m[1]) || 0;
+            }
+          }
+          const totalLen = crTotal > 0 ? crTotal : clen;
+          const pathLower = (u.pathname || "").toLowerCase();
+          const isManifest = (
+            pathLower.endsWith(".m3u8") ||
+            pathLower.endsWith(".mpd") ||
+            ctype.includes("mpegurl") ||
+            ctype.includes("dash+xml")
+          );
+          const isMediaCt = ctype.startsWith("video/") || ctype.startsWith("audio/");
+          const isMediaExt = /\.(mp4|m4v|webm|mov|mkv|flv|mp3|m4a|ogg|opus|aac|wav)$/i.test(pathLower);
+          const isBlockedCt = ctype.startsWith("text/") || ctype.startsWith("image/") || ctype.includes("json");
+          if (!isManifest && !isMediaCt && !(isMediaExt && !isBlockedCt)) return;
+          if (!isManifest && totalLen > 0 && totalLen < 12288) return;
+          if (!isManifest && /\.(ts|m4s)$/i.test(pathLower) && !isMediaCt) return;
+
+          let mMap = mediaByTab.get(details.tabId);
+          if (!mMap) {
+            mMap = new Map();
+            mediaByTab.set(details.tabId, mMap);
+          }
+          // Deduplicate by URL without query noise only if identical base URL without range/byte offsets; keep full signed URL
+          mMap.set(details.url, {
+            url: details.url,
+            mime: ctype,
+            clen: totalLen,
+            is_manifest: isManifest,
+            ts: Date.now()
+          });
+          while (mMap.size > 16) {
+            mMap.delete(mMap.keys().next().value);
+          }
+        } catch {}
+      },
+      { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other"] },
+      ["responseHeaders"]
+    );
+  }
+
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    streamsByTab.delete(tabId);
+    mediaByTab.delete(tabId);
+  });
+} catch {}
+
+async function exportNetscapeCookies(targetUrlOrList) {
+  try {
+    if (!chrome.cookies || !chrome.cookies.getAll) return "";
+    const urlList = (Array.isArray(targetUrlOrList) ? targetUrlOrList : [targetUrlOrList])
+      .filter((u) => typeof u === "string" && u.startsWith("http"));
+    if (urlList.length === 0) return "";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const seen = new Map();
+    const collect = async (query) => {
+      try {
+        const list = await chrome.cookies.getAll(query);
+        for (const c of list || []) {
+          const key = `${c.domain}|${c.path}|${c.name}`;
+          seen.set(key, c);
+        }
+      } catch {}
+    };
+    for (const targetUrl of urlList) {
+      await collect({ url: targetUrl });
+      if (/youtube\.com|youtu\.be|google\.|googleusercontent\.com|googleapis\.com/i.test(targetUrl)) {
+        await collect({ domain: "google.com" });
+        await collect({ domain: "googleusercontent.com" });
+        if (/youtube\.com|youtu\.be/i.test(targetUrl)) {
+          await collect({ domain: "youtube.com" });
+        }
+      }
+    }
+    const lines = ["# Netscape HTTP Cookie File"];
+    for (const c of seen.values()) {
+      const dom = c.domain.startsWith(".") ? c.domain : (c.hostOnly ? c.domain : `.${c.domain}`);
+      const sub = dom.startsWith(".") ? "TRUE" : "FALSE";
+      const sec = c.secure ? "TRUE" : "FALSE";
+      const exp = c.expirationDate ? Math.floor(c.expirationDate) : nowSec + 86400 * 30;
+      lines.push(`${dom}\t${sub}\t${c.path || "/"}\t${sec}\t${exp}\t${c.name}\t${c.value}`);
+    }
+    return lines.length > 1 ? lines.join("\n") : "";
+  } catch {
+    return "";
+  }
+}
+
+function getSniffedStreamsObject(tabId) {
+  const now = Date.now();
+  const out = {};
+  const map = streamsByTab.get(tabId);
+  if (map) {
+    for (const [k, v] of map.entries()) {
+      if (now - v.ts < 1800000) {
+        out[k] = { url: v.url, mime: v.mime, clen: v.clen };
+      }
+    }
+  }
+  const mMap = mediaByTab.get(tabId);
+  if (mMap && mMap.size > 0) {
+    const mediaList = [];
+    for (const v of mMap.values()) {
+      if (now - v.ts < 1800000) {
+        mediaList.push({
+          url: v.url,
+          mime: v.mime,
+          clen: v.clen,
+          is_manifest: Boolean(v.is_manifest),
+          is_media: true
+        });
+      }
+    }
+    if (mediaList.length > 0) {
+      mediaList.reverse();
+      out._media = mediaList;
+    }
+  }
+  return out;
+}
+
+async function getBridgeConfig() {
+  if (lastConfigFetch > 0 && Date.now() - lastConfigFetch < 10000) {
+    return cachedConfig;
+  }
+  return probeBridgeConfig();
+}
+
+function injectHooksIntoOpenTabs() {
+  try {
+    if (!chrome.tabs || !chrome.tabs.query) return;
+    chrome.tabs.query({}, (tabs) => {
+      if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
+      tabs.forEach((t) => {
+        if (!t || t.id < 0 || !t.url || !t.url.startsWith("http")) return;
+        try {
+          if (chrome.scripting && chrome.scripting.executeScript) {
+            chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, world: "MAIN", files: ["blob_hook.js"] }, () => { void chrome.runtime.lastError; });
+            chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["content.js"] }, () => { void chrome.runtime.lastError; });
+          } else if (chrome.tabs.executeScript) {
+            chrome.tabs.executeScript(t.id, { file: "main_world_injector.js", allFrames: true, runAt: "document_start" }, () => { void chrome.runtime.lastError; });
+            chrome.tabs.executeScript(t.id, { file: "content.js", allFrames: true, runAt: "document_idle" }, () => { void chrome.runtime.lastError; });
+          }
+        } catch {}
+      });
+    });
+  } catch {}
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.storage.local.set({ softwareInstalled: true, autoIntercept: true, firstPriority: true });
+  ensureContextMenus();
+  injectHooksIntoOpenTabs();
+});
+injectHooksIntoOpenTabs();
+
+async function sendToPollyIT(payload) {
+  try {
+    if (payload && payload.url && !payload.cookies_txt) {
+      const syncKey = `${payload.url}|${payload.referrer || ""}`;
+      const lastTs = _cookieSyncTs.get(syncKey) || 0;
+      if (Date.now() - lastTs > 15000) {
+        const ck = await Promise.race([
+          exportNetscapeCookies([payload.url, payload.referrer || ""]),
+          new Promise((r) => setTimeout(() => r(""), 180))
+        ]);
+        if (ck) {
+          payload = Object.assign({}, payload, { cookies_txt: ck });
+          _cookieSyncTs.set(syncKey, Date.now());
+        }
+      }
+    }
+  } catch {}
+  const resp = await fetch(`${BRIDGE_URL}/api/add`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return resp.ok;
+}
+
+async function sendBatchToPollyIT(urls) {
+  const resp = await fetch(`${BRIDGE_URL}/api/add_batch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ urls })
+  });
+  return resp.ok;
+}
+
+function getExtension(urlOrPath) {
+  try {
+    const clean = urlOrPath.split("?")[0].split("#")[0].toLowerCase();
+    const dot = clean.lastIndexOf(".");
+    return dot !== -1 ? clean.slice(dot) : "";
+  } catch {
+    return "";
+  }
+}
+
+function isHostExcluded(url, excludedRaw) {
+  if (!excludedRaw) return false;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    const lines = excludedRaw.split(/[\r\n,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    return lines.some(pat => host === pat || host.endsWith("." + pat.replace(/^\*\./, "")) || url.toLowerCase().includes(pat));
+  } catch {
+    return false;
+  }
+}
+
+function getAllowedExtensions(cfg) {
+  if (!cfg || !cfg.file_types) return DEFAULT_EXTENSIONS;
+  const set = new Set();
+  cfg.file_types.split(/[\s,;]+/).forEach(ext => {
+    const clean = ext.trim().toLowerCase();
+    if (clean) set.add(clean.startsWith(".") ? clean : `.${clean}`);
+  });
+  return set.size > 0 ? set : DEFAULT_EXTENSIONS;
+}
+
+function isNonDownloadableSystemUrl(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    const path = (u.pathname || "").toLowerCase();
+    if (host === "127.0.0.1" && String(u.port) === "45920") return true;
+    if (host === "clients2.google.com" || host === "update.googleapis.com") return true;
+    if (host === "addons.mozilla.org" && path.includes("/downloads/")) return true;
+    if (host === "addons.cdn.mozilla.net" || path.endsWith(".xpi") || path.endsWith(".crx")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function recordRecentlySent(url) {
+  if (!url) return;
+  const now = Date.now();
+  recentlySentUrls.set(url, now);
+  for (const [k, ts] of recentlySentUrls.entries()) {
+    if (now - ts > 6000) recentlySentUrls.delete(k);
+  }
+}
+
+function wasRecentlySent(url) {
+  const ts = recentlySentUrls.get(url);
+  return Boolean(ts && Date.now() - ts < 4500);
+}
+
+function getInnerBlobOrigin(blobUrl) {
+  try {
+    if (!blobUrl || !blobUrl.startsWith("blob:")) return "";
+    const inner = blobUrl.slice(5);
+    return new URL(inner).origin;
+  } catch {
+    return "";
+  }
+}
+
+function cacheBlobEntry(entry) {
+  if (!entry || !entry.url) return;
+  if (entry.nameHint) {
+    recentBlobNames.set(entry.url, entry.nameHint);
+    while (recentBlobNames.size > 30) {
+      recentBlobNames.delete(recentBlobNames.keys().next().value);
+    }
+  }
+  if (entry.dataUrl) {
+    recentBlobCache.set(entry.url, {
+      dataUrl: entry.dataUrl,
+      mime: entry.mime || "",
+      size: Number(entry.size || 0),
+      nameHint: entry.nameHint || recentBlobNames.get(entry.url) || "",
+      pageTitle: entry.pageTitle || "",
+      pageUrl: entry.pageUrl || "",
+      ts: Date.now()
+    });
+    const now = Date.now();
+    for (const [k, v] of recentBlobCache.entries()) {
+      if (now - v.ts > 300000) recentBlobCache.delete(k);
+    }
+    while (recentBlobCache.size > 10) {
+      recentBlobCache.delete(recentBlobCache.keys().next().value);
+    }
+  }
+}
+
+function dataUrlToUint8Array(dataUrl) {
+  const comma = dataUrl.indexOf(",");
+  if (comma === -1) return null;
+  const meta = dataUrl.slice(0, comma);
+  const body = dataUrl.slice(comma + 1);
+  const mimeMatch = /^data:([^;,]+)/i.exec(meta);
+  const mime = mimeMatch ? mimeMatch[1] : "";
+  if (/;base64$/i.test(meta)) {
+    const binStr = atob(body);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+    return { bytes, mime };
+  }
+  const decoded = decodeURIComponent(body);
+  const enc = new TextEncoder().encode(decoded);
+  return { bytes: enc, mime };
+}
+
+async function resolveBlobOrDataPayload(url, downloadItem) {
+  if (url.startsWith("data:")) {
+    try {
+      const resp = await fetch(url);
+      const ab = await resp.arrayBuffer();
+      const mime = resp.headers.get("content-type") || "";
+      return {
+        bytes: new Uint8Array(ab),
+        mime,
+        nameHint: recentBlobNames.get(url) || "",
+        pageTitle: "",
+        pageUrl: downloadItem?.referrer || ""
+      };
+    } catch {
+      const parsed = dataUrlToUint8Array(url);
+      if (parsed) {
+        return {
+          bytes: parsed.bytes,
+          mime: parsed.mime,
+          nameHint: recentBlobNames.get(url) || "",
+          pageTitle: "",
+          pageUrl: downloadItem?.referrer || ""
+        };
+      }
+      return null;
+    }
+  }
+
+async function dataUrlToBytesFast(dataUrl) {
+  try {
+    const r = await fetch(dataUrl);
+    const ab = await r.arrayBuffer();
+    if (ab.byteLength > 0) {
+      return { bytes: new Uint8Array(ab), mime: r.headers.get("content-type") || "" };
+    }
+  } catch {}
+  return dataUrlToUint8Array(dataUrl);
+}
+
+  // 1) Fast path: cached right when website called URL.createObjectURL(blob) or POLLY_DIRECT_BLOB
+  const cached = recentBlobCache.get(url);
+  if (cached && cached.dataUrl) {
+    const parsed = await dataUrlToBytesFast(cached.dataUrl);
+    if (parsed && parsed.bytes.length > 0) {
+      return {
+        bytes: parsed.bytes,
+        mime: cached.mime || parsed.mime,
+        nameHint: cached.nameHint || recentBlobNames.get(url) || "",
+        pageTitle: cached.pageTitle || "",
+        pageUrl: cached.pageUrl || ""
+      };
+    }
+  }
+
+  // 2) Ask matching origin tab(s) via content message first (works in both Firefox MV2 & Chrome MV3), then executeScript fallback
+  const innerOrigin = getInnerBlobOrigin(url);
+  const candidateTabIds = [];
+  const seenTabs = new Set();
+  const pushTab = (tid) => {
+    if (typeof tid === "number" && tid >= 0 && !seenTabs.has(tid)) {
+      seenTabs.add(tid);
+      candidateTabIds.push(tid);
+    }
+  };
+  if (downloadItem && typeof downloadItem.tabId === "number") pushTab(downloadItem.tabId);
+
+  try {
+    const tabs = await new Promise((resolve) => {
+      chrome.tabs.query({}, (list) => resolve(chrome.runtime.lastError ? [] : (list || [])));
+    });
+    if (innerOrigin) {
+      tabs.forEach((t) => {
+        if (t.active && t.url && t.url.startsWith(innerOrigin)) pushTab(t.id);
+      });
+      tabs.forEach((t) => {
+        if (t.url && t.url.startsWith(innerOrigin)) pushTab(t.id);
+      });
+    }
+    tabs.forEach((t) => {
+      if (t.active && t.url && t.url.startsWith("http")) pushTab(t.id);
+    });
+  } catch {}
+
+  for (const tabId of candidateTabIds) {
+    try {
+      const msgRes = await new Promise((resolve) => {
+        try {
+          chrome.tabs.sendMessage(tabId, { type: "POLLY_READ_BLOB_IN_TAB", url }, (r) => {
+            if (chrome.runtime.lastError) resolve(null);
+            else resolve(r || null);
+          });
+        } catch { resolve(null); }
+      });
+      if (msgRes && msgRes.ok && msgRes.dataUrl) {
+        const parsed = await dataUrlToBytesFast(msgRes.dataUrl);
+        if (parsed && parsed.bytes.length > 0) {
+          return {
+            bytes: parsed.bytes,
+            mime: msgRes.mime || parsed.mime,
+            nameHint: msgRes.nameHint || recentBlobNames.get(url) || "",
+            pageTitle: msgRes.pageTitle || "",
+            pageUrl: msgRes.pageUrl || ""
+          };
+        }
+      }
+    } catch {}
+  }
+
+  for (const tabId of candidateTabIds) {
+    try {
+      let res = null;
+      if (chrome.scripting && chrome.scripting.executeScript) {
+        const resArr = await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          args: [url],
+          func: async (bUrl) => {
+            try {
+              let blob = null;
+              const store = window.__pollyBlobStore;
+              if (store && store.get && store.get(bUrl)?.blob) {
+                blob = store.get(bUrl).blob;
+              }
+              if (!blob) {
+                const r = await fetch(bUrl);
+                if (!r.ok) return null;
+                blob = await r.blob();
+              }
+              if (!blob || !blob.size) return null;
+              const dataUrl = await new Promise((resolve, reject) => {
+                const fr = new FileReader();
+                fr.onload = () => resolve(fr.result);
+                fr.onerror = () => reject(new Error("read failed"));
+                fr.readAsDataURL(blob);
+              });
+              const names = window.__pollyBlobNames;
+              const nameHint = (names && names.get && names.get(bUrl)) || "";
+              return {
+                ok: true,
+                dataUrl,
+                mime: blob.type || "",
+                size: blob.size || 0,
+                nameHint,
+                pageTitle: document.title || "",
+                pageUrl: window.location.href || ""
+              };
+            } catch {
+              return null;
+            }
+          }
+        });
+        res = resArr && resArr[0] && resArr[0].result;
+      } else if (chrome.tabs && chrome.tabs.executeScript) {
+        const mv2Code = `(async () => {
+          try {
+            const bUrl = ${JSON.stringify(url)};
+            let blob = null;
+            try {
+              const store = window.wrappedJSObject && window.wrappedJSObject.__pollyBlobStore;
+              if (store && store.get && store.get(bUrl) && store.get(bUrl).blob) {
+                blob = store.get(bUrl).blob;
+              }
+            } catch {}
+            if (!blob) {
+              const r = await fetch(bUrl);
+              if (!r.ok) return null;
+              blob = await r.blob();
+            }
+            if (!blob || !blob.size) return null;
+            const dataUrl = await new Promise((resolve, reject) => {
+              const fr = new FileReader();
+              fr.onload = () => resolve(fr.result);
+              fr.onerror = () => reject(new Error("read failed"));
+              fr.readAsDataURL(blob);
+            });
+            return {
+              ok: true,
+              dataUrl,
+              mime: blob.type || "",
+              size: blob.size || 0,
+              nameHint: "",
+              pageTitle: document.title || "",
+              pageUrl: window.location.href || ""
+            };
+          } catch { return null; }
+        })()`;
+        res = await new Promise((resolve) => {
+          chrome.tabs.executeScript(tabId, { code: mv2Code }, (arr) => {
+            if (chrome.runtime.lastError || !arr || !arr.length) resolve(null);
+            else resolve(arr[0]);
+          });
+        });
+      }
+      if (res && res.ok && res.dataUrl) {
+        const parsed = dataUrlToUint8Array(res.dataUrl);
+        if (parsed && parsed.bytes.length > 0) {
+          return {
+            bytes: parsed.bytes,
+            mime: res.mime || parsed.mime,
+            nameHint: res.nameHint || recentBlobNames.get(url) || "",
+            pageTitle: res.pageTitle || "",
+            pageUrl: res.pageUrl || ""
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // 3) Final fallback: direct fetch inside background worker (supported in some contexts/browsers)
+  try {
+    const r = await fetch(url);
+    if (r.ok) {
+      const ab = await r.arrayBuffer();
+      if (ab.byteLength > 0) {
+        return {
+          bytes: new Uint8Array(ab),
+          mime: r.headers.get("content-type") || "",
+          nameHint: recentBlobNames.get(url) || "",
+          pageTitle: "",
+          pageUrl: innerOrigin
+        };
+      }
+    }
+  } catch {}
+
+  return null;
+}
+
+async function sendBlobToPollyIT(url, downloadItem, explicitName = "") {
+  const resolved = await resolveBlobOrDataPayload(url, downloadItem);
+  if (!resolved || !resolved.bytes || resolved.bytes.length === 0) return false;
+
+  const effMime = resolved.mime || detectMimeFromBytes(resolved.bytes);
+  const dlFilename = explicitName || (downloadItem?.filename ? downloadItem.filename.split(/[\\/]/).pop() : "");
+  const nameHint = dlFilename || resolved.nameHint || resolved.pageTitle || "";
+  const resp = await fetch(`${BRIDGE_URL}/api/blob_download`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-Filename": encodeURIComponent(nameHint),
+      "X-Mime": effMime || "",
+      "X-Referrer": encodeURIComponent(downloadItem?.referrer || resolved.pageUrl || getInnerBlobOrigin(url) || ""),
+      "X-Source-Url": encodeURIComponent(url)
+    },
+    body: resolved.bytes
+  });
+  return resp.ok;
+}
+
+function detectMimeFromBytes(u) {
+  if (!u || u.length < 4) return "";
+  if (u[0] === 0x25 && u[1] === 0x50 && u[2] === 0x44 && u[3] === 0x46) return "application/pdf";
+  if (u[0] === 0x50 && u[1] === 0x4B && u[2] === 0x03 && u[3] === 0x04) return "application/zip";
+  if (u[0] === 0x52 && u[1] === 0x61 && u[2] === 0x72 && u[3] === 0x21) return "application/x-rar-compressed";
+  if (u[0] === 0x37 && u[1] === 0x7A && u[2] === 0xBC && u[3] === 0xAF) return "application/x-7z-compressed";
+  if (u.length >= 8 && u[4] === 0x66 && u[5] === 0x74 && u[6] === 0x79 && u[7] === 0x70) return "video/mp4";
+  if (u[0] === 0x1A && u[1] === 0x45 && u[2] === 0xDF && u[3] === 0xA3) return "video/webm";
+  if ((u[0] === 0x49 && u[1] === 0x44 && u[2] === 0x33) || (u[0] === 0xFF && (u[1] & 0xE0) === 0xE0)) return "audio/mpeg";
+  if (u[0] === 0x4F && u[1] === 0x67 && u[2] === 0x67 && u[3] === 0x53) return "audio/ogg";
+  return "";
+}
+
+function isStrongDirectMime(mime) {
+  const t = String(mime || "").toLowerCase();
+  return (
+    t.includes("pdf") ||
+    t.includes("zip") ||
+    t.includes("octet-stream") ||
+    t.includes("excel") ||
+    t.includes("spreadsheet") ||
+    t.includes("word") ||
+    t.includes("officedocument") ||
+    t.includes("powerpoint") ||
+    t.includes("csv") ||
+    t.includes("rar") ||
+    t.includes("7z") ||
+    t.includes("gzip") ||
+    t.includes("tar")
+  );
+}
+
+function isStrongBlobDirectMime(mime) {
+  const t = String(mime || "").toLowerCase();
+  return isStrongDirectMime(t) || t.startsWith("video/") || t.startsWith("audio/");
+}
+
+// Intercept tabs that navigate directly to a downloadable blob: document (window.open('', '_blank'); win.location = blobUrl OR window.open(blobUrl))
+const handledTabBlobs = new Set();
+async function maybeCaptureBlobTab(tabId, rawUrl, openerTabId) {
+  const tabUrl = rawUrl || "";
+  if (!tabUrl.startsWith("blob:http")) return;
+  if (!memSoftwareInstalled || !memAutoIntercept || !memBridgeOnline) return;
+  if (Date.now() < preventInterceptUntil) return;
+  if (handledTabBlobs.has(tabUrl) || wasRecentlySent(tabUrl)) return;
+  const cfg = cachedConfig || {};
+  if (cfg.first_priority_capture === false) return;
+  if (isHostExcluded(tabUrl.slice(5), cfg.excluded_sites)) return;
+
+  handledTabBlobs.add(tabUrl);
+  setTimeout(() => handledTabBlobs.delete(tabUrl), 15000);
+
+  try {
+    const resolved = await resolveBlobOrDataPayload(tabUrl, {
+      tabId: typeof openerTabId === "number" ? openerTabId : -1,
+      referrer: getInnerBlobOrigin(tabUrl)
+    });
+    if (!resolved || !resolved.bytes || !resolved.bytes.length) return;
+    const effMime = resolved.mime || detectMimeFromBytes(resolved.bytes);
+    if (!isStrongBlobDirectMime(effMime)) return;
+
+    const nameHint = resolved.nameHint || resolved.pageTitle || "";
+    const resp = await fetch(`${BRIDGE_URL}/api/blob_download`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(nameHint),
+        "X-Mime": effMime || "",
+        "X-Referrer": encodeURIComponent(resolved.pageUrl || getInnerBlobOrigin(tabUrl) || ""),
+        "X-Source-Url": encodeURIComponent(tabUrl)
+      },
+      body: resolved.bytes
+    });
+    if (resp.ok) {
+      memBridgeOnline = true;
+      recordRecentlySent(tabUrl);
+      try {
+        chrome.tabs.remove(tabId, () => { void chrome.runtime.lastError; });
+      } catch {}
+    }
+  } catch {}
+}
+
+try {
+  if (chrome.tabs && chrome.tabs.onCreated) {
+    chrome.tabs.onCreated.addListener((tab) => {
+      const u = tab?.pendingUrl || tab?.url || "";
+      if (u.startsWith("blob:http")) maybeCaptureBlobTab(tab.id, u, tab.openerTabId);
+    });
+  }
+  if (chrome.tabs && chrome.tabs.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (changeInfo?.status === "loading" && changeInfo?.url && changeInfo.url.startsWith("http")) {
+        streamsByTab.delete(tabId);
+        mediaByTab.delete(tabId);
+      }
+      const u = changeInfo?.url || tab?.pendingUrl || tab?.url || "";
+      if (u.startsWith("blob:http")) maybeCaptureBlobTab(tabId, u, tab?.openerTabId);
+    });
+  }
+} catch {}
+
+function shouldClaimInDetermining(downloadItem) {
+  if (!downloadItem || handledDownloadIds.has(downloadItem.id)) return false;
+  if (!memSoftwareInstalled || !memAutoIntercept) return false;
+  const url = downloadItem.finalUrl || downloadItem.url;
+  if (!url) return false;
+  const isBlobOrData = url.startsWith("blob:") || url.startsWith("data:");
+  if (!isBlobOrData && (!url.startsWith("http") || isNonDownloadableSystemUrl(url))) return false;
+  if (Date.now() < preventInterceptUntil) return false;
+
+  const cfg = cachedConfig || {};
+  const checkHostUrl = url.startsWith("blob:") ? url.slice(5) : url;
+  if (isHostExcluded(checkHostUrl, cfg.excluded_sites) || isHostExcluded(downloadItem.referrer || "", cfg.excluded_sites)) {
+    return false;
+  }
+
+  if (!isBlobOrData && cfg.intercept_all_downloads === false && !wasRecentlySent(url)) {
+    const allowedExts = getAllowedExtensions(cfg);
+    const ext = getExtension(downloadItem.filename || url);
+    if (!allowedExts.has(ext) && !(downloadItem.fileSize && downloadItem.fileSize > 262144)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function interceptBrowserDownload(downloadItem, isDetermining = false, suggestCb = null) {
+  if (!downloadItem || handledDownloadIds.has(downloadItem.id)) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+  if (!memSoftwareInstalled || !memAutoIntercept) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+  const url = downloadItem.finalUrl || downloadItem.url;
+  if (!url) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+  const isBlobOrData = url.startsWith("blob:") || url.startsWith("data:");
+  if (!isBlobOrData && (!url.startsWith("http") || isNonDownloadableSystemUrl(url))) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+  if (Date.now() < preventInterceptUntil) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+  if (wasRecentlySent(url)) {
+    handledDownloadIds.add(downloadItem.id);
+    chrome.downloads.cancel(downloadItem.id, () => {
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: downloadItem.id }, () => { void chrome.runtime.lastError; });
+    });
+    return;
+  }
+
+  const cfg = cachedConfig || {};
+  const checkHostUrl = url.startsWith("blob:") ? url.slice(5) : url;
+  if (isHostExcluded(checkHostUrl, cfg.excluded_sites) || isHostExcluded(downloadItem.referrer || "", cfg.excluded_sites)) {
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    return;
+  }
+
+  if (isBlobOrData) {
+    try {
+      chrome.downloads.pause(downloadItem.id, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+
+    handledDownloadIds.add(downloadItem.id);
+    try {
+      const ok = await sendBlobToPollyIT(url, downloadItem);
+      if (ok) {
+        memBridgeOnline = true;
+        recordRecentlySent(url);
+        chrome.downloads.cancel(downloadItem.id, () => {
+          void chrome.runtime.lastError;
+          chrome.downloads.erase({ id: downloadItem.id }, () => {
+            void chrome.runtime.lastError;
+          });
+        });
+        return;
+      }
+    } catch {
+      memBridgeOnline = false;
+    }
+
+    handledDownloadIds.delete(downloadItem.id);
+    if (suggestCb) { try { suggestCb(); } catch {} }
+    try {
+      chrome.downloads.resume(downloadItem.id, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+    return;
+  }
+
+  const interceptAll = cfg.intercept_all_downloads !== false;
+  if (!interceptAll) {
+    const allowedExts = getAllowedExtensions(cfg);
+    const ext = getExtension(downloadItem.filename || url);
+    const shouldIntercept = allowedExts.has(ext) || (downloadItem.fileSize && downloadItem.fileSize > 262144);
+    if (!shouldIntercept) {
+      if (suggestCb) { try { suggestCb(); } catch {} }
+      return;
+    }
+  }
+
+  handledDownloadIds.add(downloadItem.id);
+
+  // Immediately pause Chrome download at 0ms so Polly IT wins race against IDM/other downloaders
+  try {
+    chrome.downloads.pause(downloadItem.id, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {}
+
+  try {
+    const ok = await sendToPollyIT({
+      url,
+      filename: downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "",
+      referrer: downloadItem.referrer || "",
+      start_now: true
+    });
+    if (ok) {
+      memBridgeOnline = true;
+      recordRecentlySent(url);
+      chrome.downloads.cancel(downloadItem.id, () => {
+        void chrome.runtime.lastError;
+        chrome.downloads.erase({ id: downloadItem.id }, () => {
+          void chrome.runtime.lastError;
+        });
+      });
+      return;
+    }
+  } catch {
+    memBridgeOnline = false;
+  }
+
+  // App is offline: release suggest & resume Chrome download so user never loses the file
+  handledDownloadIds.delete(downloadItem.id);
+  if (suggestCb) { try { suggestCb(); } catch {} }
+  try {
+    chrome.downloads.resume(downloadItem.id, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {}
+}
+
+// 1st-Priority interception: pause at 0ms in onCreated; on Chromium let onDeterminingFilename
+// synchronously hold Save-As dialog (`return true`) before cancelling & handing off to PDM.
+chrome.downloads.onCreated.addListener((downloadItem) => {
+  if (!downloadItem || !shouldClaimInDetermining(downloadItem)) return;
+  try {
+    chrome.downloads.pause(downloadItem.id, () => {
+      void chrome.runtime.lastError;
+    });
+  } catch {}
+
+  if (!chrome.downloads.onDeterminingFilename) {
+    interceptBrowserDownload(downloadItem, false, null);
+    return;
+  }
+
+  // Safety fallback only if Chrome doesn't fire onDeterminingFilename within 400ms
+  setTimeout(() => {
+    if (!handledDownloadIds.has(downloadItem.id)) {
+      chrome.downloads.search({ id: downloadItem.id }, (items) => {
+        if (chrome.runtime.lastError || !items || !items.length) return;
+        if (!handledDownloadIds.has(downloadItem.id) && items[0].state !== "interrupted") {
+          interceptBrowserDownload(items[0], true, null);
+        }
+      });
+    }
+  }, 400);
+});
+
+if (chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
+    if (!shouldClaimInDetermining(downloadItem)) return false;
+    interceptBrowserDownload(downloadItem, true, suggest);
+    return true;
+  });
+}
+
+// Firefox MV2: intercept direct HTTP PDF/attachment navigations (Content-Type: application/pdf or Content-Disposition: attachment)
+try {
+  if (!chrome.downloads.onDeterminingFilename && chrome.webRequest && chrome.webRequest.onHeadersReceived) {
+    chrome.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        if (!memSoftwareInstalled || !memAutoIntercept || !memBridgeOnline) return;
+        if (Date.now() < preventInterceptUntil) return;
+        if (details.method !== "GET" || !details.url || !details.url.startsWith("http")) return;
+        if (isNonDownloadableSystemUrl(details.url)) return;
+        if (wasRecentlySent(details.url)) return { cancel: true };
+
+        const cfg = cachedConfig || {};
+        if (cfg.first_priority_capture === false) return;
+        if (isHostExcluded(details.url, cfg.excluded_sites) || isHostExcluded(details.originUrl || details.initiator || "", cfg.excluded_sites)) {
+          return;
+        }
+
+        const hdrs = details.responseHeaders || [];
+        let ctype = "";
+        let cdisp = "";
+        for (const h of hdrs) {
+          const n = (h.name || "").toLowerCase();
+          if (n === "content-type") ctype = (h.value || "").toLowerCase();
+          else if (n === "content-disposition") cdisp = (h.value || "");
+        }
+        const isAttach = /attachment/i.test(cdisp);
+        const isPdfOrBin = isStrongDirectMime(ctype);
+        if (!isAttach && !isPdfOrBin) return;
+
+        let fn = "";
+        const mStar = /filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i.exec(cdisp);
+        const mPlain = /filename\s*=\s*"?([^";]+)"?/i.exec(cdisp);
+        if (mStar && mStar[1]) {
+          try { fn = decodeURIComponent(mStar[1].trim()); } catch { fn = mStar[1].trim(); }
+        } else if (mPlain && mPlain[1]) {
+          fn = mPlain[1].trim();
+        }
+        recordRecentlySent(details.url);
+        sendToPollyIT({
+          url: details.url,
+          filename: fn,
+          referrer: details.originUrl || details.documentUrl || "",
+          start_now: true
+        }).catch(() => {});
+        return { cancel: true };
+      },
+      { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },
+      ["blocking", "responseHeaders"]
+    );
+  }
+} catch {}
+
+// Context menu clicks
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === "polly-download-link") {
+    const targetUrl = info.linkUrl || info.srcUrl;
+    if (targetUrl && (targetUrl.startsWith("blob:") || targetUrl.startsWith("data:"))) {
+      try {
+        await sendBlobToPollyIT(targetUrl, { tabId: tab?.id ?? -1, referrer: info.pageUrl || "" });
+      } catch {}
+    } else if (targetUrl && targetUrl.startsWith("http")) {
+      try {
+        await sendToPollyIT({ url: targetUrl, referrer: info.pageUrl || "", start_now: true });
+      } catch {}
+    }
+  } else if (info.menuItemId === "polly-download-all" && tab?.id) {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const urls = new Set();
+          document.querySelectorAll("a[href]").forEach(a => {
+            if (a.href && a.href.startsWith("http")) urls.add(a.href);
+          });
+          return Array.from(urls);
+        }
+      });
+      const links = results?.[0]?.result || [];
+      if (links.length > 0) {
+        await sendBatchToPollyIT(links.slice(0, 200));
+      }
+    } catch {}
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "POLLY_CACHE_BLOB") {
+    cacheBlobEntry(msg);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "POLLY_DIRECT_BLOB") {
+    cacheBlobEntry(msg);
+    const targetUrl = msg.url || "";
+    if (!memSoftwareInstalled || !memAutoIntercept || Date.now() < preventInterceptUntil) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    if (wasRecentlySent(targetUrl)) {
+      sendResponse({ ok: true });
+      return false;
+    }
+    const cfg = cachedConfig || {};
+    const checkHostUrl = targetUrl.startsWith("blob:") ? targetUrl.slice(5) : targetUrl;
+    if (isHostExcluded(checkHostUrl, cfg.excluded_sites) || isHostExcluded(msg.pageUrl || "", cfg.excluded_sites)) {
+      sendResponse({ ok: false });
+      return false;
+    }
+    (async () => {
+      try {
+        const ok = await sendBlobToPollyIT(
+          targetUrl,
+          { tabId: _sender?.tab?.id ?? -1, referrer: msg.pageUrl || "", filename: msg.nameHint || "" },
+          msg.nameHint || msg.pageTitle || ""
+        );
+        if (ok) {
+          memBridgeOnline = true;
+          recordRecentlySent(targetUrl);
+          sendResponse({ ok: true });
+        } else {
+          sendResponse({ ok: false });
+        }
+      } catch {
+        memBridgeOnline = false;
+        sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === "POLLY_GET_CONFIG") {
+    syncLocalPrefs();
+    getBridgeConfig()
+      .then((cfg) => sendResponse({
+        ok: true,
+        online: memBridgeOnline,
+        installed: memSoftwareInstalled,
+        data: Object.assign({}, cfg, {
+          softwareInstalled: memSoftwareInstalled,
+          autoIntercept: memAutoIntercept,
+          first_priority_capture: memFirstPriority && cfg.first_priority_capture !== false
+        })
+      }))
+      .catch(() => sendResponse({ ok: false, online: false, installed: memSoftwareInstalled }));
+    return true;
+  }
+  if (msg.type === "POLLY_PING") {
+    fetch(`${BRIDGE_URL}/api/ping`)
+      .then((r) => {
+        memBridgeOnline = r.ok;
+        sendResponse({ ok: r.ok, online: r.ok });
+      })
+      .catch(() => {
+        memBridgeOnline = false;
+        sendResponse({ ok: false, online: false });
+      });
+    return true;
+  }
+  if (msg.type === "POLLY_PREVENT_TEMP") {
+    preventInterceptUntil = Date.now() + 3500;
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "POLLY_SEND_URL") {
+    const targetUrl = msg.payload?.url || "";
+    if (msg.fromLinkClick && targetUrl) {
+      recordRecentlySent(targetUrl);
+    }
+    sendToPollyIT(msg.payload)
+      .then((ok) => {
+        memBridgeOnline = ok || memBridgeOnline;
+        sendResponse({ ok });
+      })
+      .catch(() => {
+        memBridgeOnline = false;
+        sendResponse({ ok: false });
+      });
+    return true;
+  }
+  if (msg.type === "POLLY_SEND_BLOB_URL" && msg.url) {
+    (async () => {
+      try {
+        const ok = await sendBlobToPollyIT(
+          msg.url,
+          { tabId: _sender?.tab?.id ?? -1, referrer: msg.pageUrl || "", filename: msg.filename || "" },
+          msg.filename || msg.pageTitle || ""
+        );
+        if (ok) {
+          memBridgeOnline = true;
+          recordRecentlySent(msg.url);
+        }
+        sendResponse({ ok });
+      } catch {
+        memBridgeOnline = false;
+        sendResponse({ ok: false });
+      }
+    })();
+    return true;
+  }
+  if (msg.type === "POLLY_SEND_BATCH") {
+    sendBatchToPollyIT(msg.urls)
+      .then((ok) => sendResponse({ ok }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (msg.type === "POLLY_GET_FORMATS") {
+    const hasPageFormats = Boolean(msg.pageData && Array.isArray(msg.pageData.formats) && msg.pageData.formats.length > 0);
+    const cacheKey = msg.blobMeta?.url || msg.mediaSrc || msg.url;
+    const cached = bgFormatCache.get(cacheKey);
+    if (!hasPageFormats && !msg.blobMeta?.ok && cached && Date.now() - cached.ts < 300000) {
+      sendResponse({ ok: true, data: cached.data });
+      return false;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const tabId = _sender?.tab?.id ?? -1;
+    (async () => {
+      try {
+        const cookiesTxt = await exportNetscapeCookies([msg.url, msg.pageUrl || ""]);
+        const sniffed = getSniffedStreamsObject(tabId);
+        const r = await fetch(`${BRIDGE_URL}/api/video_formats`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: msg.url,
+            page_url: msg.pageUrl || "",
+            page_title: msg.pageTitle || "",
+            media_src: msg.mediaSrc || "",
+            blob_meta: msg.blobMeta || null,
+            page_data: msg.pageData || null,
+            sniffed_streams: sniffed,
+            cookies_txt: cookiesTxt
+          }),
+          signal: ctrl.signal
+        });
+        clearTimeout(timer);
+        const data = r.ok ? await r.json() : null;
+        if (data && Array.isArray(data.options)) {
+          const hasHeights = data.options.some((o) => Number(o.height || 0) >= 144);
+          const hasAny = data.options.length > 0;
+          if (hasAny && (hasHeights || !/youtube\.com|youtu\.be/i.test(msg.url))) {
+            bgFormatCache.set(cacheKey, { ts: Date.now(), data });
+          }
+          sendResponse({ ok: true, data });
+        } else {
+          sendResponse({ ok: false, offline: false, data: null });
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        if (err && err.name === "AbortError") {
+          sendResponse({ ok: false, timeout: true, data: null });
+          return;
+        }
+        let isOffline = true;
+        try {
+          const pr = await fetch(`${BRIDGE_URL}/api/ping`);
+          if (pr.ok) isOffline = false;
+        } catch {}
+        sendResponse({ ok: false, offline: isOffline, data: null });
+      }
+    })();
+    return true;
+  }
+});

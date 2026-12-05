@@ -48,3 +48,6 @@ powershell -ExecutionPolicy Bypass -File build_release.ps1
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).

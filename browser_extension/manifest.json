@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Polly IT Download Manager Integration",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0MLtp5LlPtYtOpnQsSG1H2Su9vIy6WOyzf0UcqD/q7V1FAbMyC3Avdpb8JEe1+2Mtl74/m52hWmvPMiw7oHde6BPJM27jH+Xl2i1+VrjgdNslsHhw0lnlGvhu+oJ2J3uCBWIH2VMhfBl5t4D34TxHIgMeaeC29Y2mcO/RaUJq1H793C4nE7sVW325xRAzc0CGDkp4OQKQ/PKrP+XAUoPfwDakdsL6mq96hVPEpzxTrNsSdHnwsponq9yHR4ycIRTP+gaj94fJrlRI0HJRPp/q7lXtz9a4xfCKA9bcDKfmGht4hjAGiTcVwKL/JXhXnSEHhg4idD+hbQcttMRJk+/QIDAQAB",
   "description": "Integrate Chrome/Edge/Brave with Polly IT Download Manager for fast multi-threaded downloads and video grabbing.",
   "permissions": [

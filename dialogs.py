@@ -1497,22 +1497,21 @@ class BrowserIntegrationDialog(tk.Toplevel):
         ff_tab = ttk.Frame(nb, padding=10)
         nb.add(ff_tab, text="Mozilla Firefox / Waterfox / LibreWolf")
         ff_text = (
-            "Method A — Standard Mozilla Firefox:\n"
-            "1. Open  about:debugging#/runtime/this-firefox  in Firefox.\n"
-            "2. Click 'Load Temporary Add-on...'\n"
-            "3. Select manifest.json inside:\n"
-            f"   {FIREFOX_EXTENSION_DIR}\n\n"
-            "Method B — Firefox Developer Ed. / Nightly / LibreWolf / Waterfox ONLY:\n"
-            "(Note: Standard Firefox Release ignores xpinstall.signatures.required unless signed on AMO.)\n"
-            "1. Open about:config -> set  xpinstall.signatures.required  to  false\n"
-            "2. Open about:addons -> Gear icon -> 'Install Add-on From File...'\n"
-            "3. Select  pollyit_firefox.xpi  inside the Firefox extension folder."
+            "Method A — Recommended (Official Mozilla Add-ons Store, Permanent):\n"
+            "1. Open in Firefox (or click 'Firefox Add-on Store...' below):\n"
+            "   https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/\n"
+            "2. Click 'Add to Firefox' to install permanently with automatic updates.\n\n"
+            "Method B — Local Unpacked Test (Temporary Add-on):\n"
+            "1. Open  about:debugging#/runtime/this-firefox  -> 'Load Temporary Add-on...'\n"
+            "2. Select manifest.json inside:\n"
+            f"   {FIREFOX_EXTENSION_DIR}"
         )
         ttk.Label(ff_tab, text=ff_text, justify="left").pack(anchor="w")
 
         btn_row = ttk.Frame(frame)
         btn_row.pack(fill="x")
         ttk.Button(btn_row, text="Chrome/Edge Folder", command=self._open_ext_dir).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_row, text="Firefox Add-on Store...", command=self._open_ff_store).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="Firefox Folder", command=self._open_ff_dir).pack(side="left", padx=(0, 6))
         if self.on_open_guide:
             ttk.Button(btn_row, text="User Guide (বাংলা)...", command=self.on_open_guide).pack(side="left")
@@ -1522,6 +1521,11 @@ class BrowserIntegrationDialog(tk.Toplevel):
     def _open_ext_dir(self) -> None:
         if os.path.isdir(EXTENSION_DIR):
             os.startfile(str(EXTENSION_DIR))
+
+    def _open_ff_store(self) -> None:
+        import webbrowser
+
+        webbrowser.open("https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/")
 
     def _open_ff_dir(self) -> None:
         target = FIREFOX_EXTENSION_DIR if os.path.isdir(FIREFOX_EXTENSION_DIR) else EXTENSION_DIR

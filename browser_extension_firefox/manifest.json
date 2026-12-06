@@ -1,11 +1,11 @@
 {
   "manifest_version": 2,
   "name": "Polly IT Download Manager Integration",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Integrate Mozilla Firefox, Waterfox & LibreWolf with Polly IT Download Manager for fast multi-threaded downloads and video grabbing.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "pollyit-dlm-self@pollyit.local",
+      "id": "pollyit-dlm@pollyit.local",
       "strict_min_version": "140.0",
       "data_collection_permissions": {
         "required": ["none"]

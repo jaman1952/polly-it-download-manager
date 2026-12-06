@@ -283,13 +283,26 @@
       <div class="step">
         <div class="num">A</div>
         <div class="step-body">
-          <strong>পদ্ধতি ১ — সাধারণ Mozilla Firefox-এর জন্য (তাৎক্ষণিক ব্যবহার):</strong><br />
-          ১) Firefox অ্যাড্রেস বারে নিচের লিংকটি কপি করে ওপেন করুন:
+          <strong>পদ্ধতি ১ — অফিশিয়াল Mozilla Add-ons স্টোর থেকে স্থায়ী ইনস্টল (সবার জন্য সহজ ও সুপারিশকৃত):</strong><br />
+          ১) Firefox দিয়ে নিচের লিংকটি খুলুন এবং সরাসরি <strong>"Add to Firefox"</strong> বাটনে ক্লিক করুন:
+          <div class="copy-box">
+            <span>https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/</span>
+            <button class="copy-btn" onclick="copyText('https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/', this)">লিংক কপি</button>
+          </div>
+          ২) এক ক্লিকেই আপনার স্ট্যান্ডার্ড Firefox-এ স্থায়ীভাবে ইনস্টল হয়ে যাবে (ব্রাউজার বন্ধ করলেও মুছবে না)।
+        </div>
+      </div>
+
+      <div class="step">
+        <div class="num">B</div>
+        <div class="step-body">
+          <strong>পদ্ধতি ২ — লোকাল আনপ্যাকড ফোল্ডার থেকে টেম্পোরারি টেস্ট (ডেভেলপার/লোকাল বিল্ড):</strong><br />
+          ১) Firefox অ্যাড্রেস বারে নিচের লিংকটি ওপেন করুন:
           <div class="copy-box">
             <span>about:debugging#/runtime/this-firefox</span>
             <button class="copy-btn" onclick="copyText('about:debugging#/runtime/this-firefox', this)">কপি</button>
           </div>
-          ২) <strong>"Load Temporary Add-on..."</strong> বাটনে ক্লিক করুন এবং নিচের ফোল্ডারের ভেতরের <strong>manifest.json</strong> ফাইলটি সিলেক্ট করুন:
+          ২) <strong>"Load Temporary Add-on..."</strong> বাটনে ক্লিক করে নিচের ফোল্ডারের ভেতরের <strong>manifest.json</strong> ফাইলটি সিলেক্ট করুন:
           <div class="copy-box">
             <span id="ffPath">{FIREFOX_EXT_PATH}</span>
             <button class="copy-btn" onclick="copyText(document.getElementById('ffPath').textContent, this)">পাথ কপি করুন</button>
@@ -297,23 +310,8 @@
         </div>
       </div>
 
-      <div class="step">
-        <div class="num">B</div>
-        <div class="step-body">
-          <strong>পদ্ধতি ২ — শুধুমাত্র Firefox Developer Edition / Nightly / LibreWolf / Waterfox-এর জন্য:</strong><br />
-          ১) অ্যাড্রেস বারে যান:
-          <div class="copy-box">
-            <span>about:config</span>
-            <button class="copy-btn" onclick="copyText('about:config', this)">কপি</button>
-          </div>
-          ২) সার্চ বক্সে লিখুন <code>xpinstall.signatures.required</code> এবং ডাবল-ক্লিক করে মানটি <strong>false</strong> করুন।<br />
-          ৩) এবার <code>about:addons</code> পেজে গিয়ে সেটিংস (⚙) আইকন থেকে <strong>"Install Add-on From File..."</strong> সিলেক্ট করে ওপরের Firefox ফোল্ডারের ভেতরের <strong>pollyit_firefox.xpi</strong> ফাইলটি বেছে নিন।
-        </div>
-      </div>
-
-      <div class="note">
-        <strong>গুরুত্বপূর্ণ সতর্কতা (Standard Firefox):</strong> সাধারণ <strong>Mozilla Firefox (Release)</strong>-এ Mozilla-র সিকিউরিটি লকের কারণে <code>about:config</code>-এ <code>xpinstall.signatures.required = false</code> করলেও <code>.xpi</code> ইনস্টল হয় না (<em>"has not been verified"</em> দেখায়)।<br />
-        সাধারণ Firefox-এ চালাতে চাইলে ওপরের <strong>পদ্ধতি A</strong> (<code>about:debugging#/runtime/this-firefox</code> → <strong>Load Temporary Add-on...</strong> → <code>manifest.json</code>) ব্যবহার করুন। আর স্থায়ীভাবে <code>about:addons</code> থেকে ইনস্টল করতে <strong>Firefox Developer Edition / LibreWolf / Waterfox</strong> ব্যবহার করুন অথবা <a href="https://addons.mozilla.org/developers/" target="_blank">addons.mozilla.org/developers</a> থেকে সাইনড XPI তৈরি করে নিতে হবে।
+      <div class="tip">
+        <strong>টিপস:</strong> স্থায়ী ব্যবহারের জন্য ওপরের <strong>পদ্ধতি A (Mozilla Add-ons স্টোর)</strong> ব্যবহার করুন। আর Firefox Developer Edition / LibreWolf / Waterfox ব্যবহার করলে লোকাল <code>pollyit_firefox.xpi</code> সরাসরি <code>about:addons</code> থেকেও ইনস্টল করা যায়।
       </div>
     </div>
 

@@ -20,6 +20,7 @@ Pre-built Windows installers and packages are published on the [GitHub Releases]
 
 - `Polly_IT_Download_Manager_Setup.exe` — Windows Setup Wizard (recommended)
 - `PollyITDownloadManager.exe` — Portable standalone executable
+- **Microsoft Edge Extension:** [Install from Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/polly-it-download-manager/adhfnkeapaimlkfndoaeonkkbbhpdlob)
 - **Firefox Extension:** [Install PIDM Integration from Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/) (or `pollyit_firefox.xpi`)
 
 > **Note for Windows SmartScreen / Smart App Control:** Unsigned community builds may trigger a Windows warning until code-signing approval is active. You can always verify the source code here and run directly via Python below.

@@ -18,6 +18,7 @@ from app_config import (
     TEMP_DIR,
     format_size,
     get_all_categories,
+    is_windows_startup_enabled,
     set_windows_startup,
 )
 from downloader import get_dialup_connections
@@ -339,7 +340,9 @@ class OptionsDialog(tk.Toplevel):
             command=lambda: self.on_open_browser_setup() if self.on_open_browser_setup else None,
         ).pack(side="right")
 
-        self.startup_var = tk.BooleanVar(value=bool(self.settings.get("launch_on_startup", False)))
+        import sys
+        startup_default = is_windows_startup_enabled() if sys.platform == "win32" else bool(self.settings.get("launch_on_startup", True))
+        self.startup_var = tk.BooleanVar(value=startup_default)
         ttk.Checkbutton(gen, text=f"Launch {APP_NAME} on Windows startup", variable=self.startup_var).pack(anchor="w", pady=1)
 
         tray_row = ttk.Frame(gen)

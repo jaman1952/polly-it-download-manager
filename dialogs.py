@@ -1483,6 +1483,9 @@ class BrowserIntegrationDialog(tk.Toplevel):
         cr_tab = ttk.Frame(nb, padding=10)
         nb.add(cr_tab, text="Chrome / Edge / Brave / Opera")
         cr_text = (
+            "Recommended for Microsoft Edge (1-Click Store Install):\n"
+            "   https://microsoftedge.microsoft.com/addons/detail/polly-it-download-manager/adhfnkeapaimlkfndoaeonkkbbhpdlob\n\n"
+            "Chrome / Brave / Opera / Unpacked Local Folder:\n"
             "1. Open your browser's Extensions page:\n"
             "   • Google Chrome:  chrome://extensions\n"
             "   • Microsoft Edge: edge://extensions\n"
@@ -1490,7 +1493,7 @@ class BrowserIntegrationDialog(tk.Toplevel):
             "   • Opera / Vivaldi: opera://extensions  |  vivaldi://extensions\n"
             "2. Turn ON 'Developer mode' (top-right toggle).\n"
             "3. Click 'Load unpacked' and select this folder:\n"
-            f"   {EXTENSION_DIR}\n"
+            f"   {EXTENSION_DIR}"
         )
         ttk.Label(cr_tab, text=cr_text, justify="left").pack(anchor="w")
 
@@ -1510,6 +1513,7 @@ class BrowserIntegrationDialog(tk.Toplevel):
 
         btn_row = ttk.Frame(frame)
         btn_row.pack(fill="x")
+        ttk.Button(btn_row, text="Edge Add-on Store...", command=self._open_edge_store).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="Chrome/Edge Folder", command=self._open_ext_dir).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="Firefox Add-on Store...", command=self._open_ff_store).pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="Firefox Folder", command=self._open_ff_dir).pack(side="left", padx=(0, 6))
@@ -1517,6 +1521,11 @@ class BrowserIntegrationDialog(tk.Toplevel):
             ttk.Button(btn_row, text="User Guide (বাংলা)...", command=self.on_open_guide).pack(side="left")
         ttk.Button(btn_row, text="Close", command=self.destroy).pack(side="right")
         center_window(self, parent)
+
+    def _open_edge_store(self) -> None:
+        import webbrowser
+
+        webbrowser.open("https://microsoftedge.microsoft.com/addons/detail/polly-it-download-manager/adhfnkeapaimlkfndoaeonkkbbhpdlob")
 
     def _open_ext_dir(self) -> None:
         if os.path.isdir(EXTENSION_DIR):

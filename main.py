@@ -100,11 +100,14 @@ class _ToolTip:
 class PollyITDownloadManager(tk.Tk):
     """Full IDM-inspired main application window."""
 
-    def __init__(self) -> None:
+    def __init__(self, start_minimized: bool = False) -> None:
         super().__init__()
         self.storage = StorageManager()
         self.settings = self.storage.load_settings()
         ensure_dirs(self.settings)
+        self._boot_minimized = bool(start_minimized or self.settings.get("start_minimized"))
+        if self._boot_minimized:
+            self.withdraw()
 
         self.title(f"{APP_NAME} {APP_VERSION}")
         self.geometry("1160x660")
@@ -190,7 +193,7 @@ class PollyITDownloadManager(tk.Tk):
         )
         self.tray.start()
 
-        if self.settings.get("start_minimized"):
+        if self._boot_minimized:
             self.withdraw()
 
         self.after(40, self._poll_ui_queue)
@@ -2160,7 +2163,7 @@ def main() -> None:
         return
     if _activate_existing_instance():
         return
-    app = PollyITDownloadManager()
+    app = PollyITDownloadManager(start_minimized=("--minimized" in sys.argv))
     app.mainloop()
 
 

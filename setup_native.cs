@@ -26,6 +26,8 @@ namespace PollyITSetup
         public const string APP_VERSION = "2.1.1";
         public const string EXE_NAME = "PollyITDownloadManager.exe";
         public const string FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm";
+        public const string EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob";
+        public const string CHROME_STORE_EXT_ID = ""; // Set after publishing on Chrome Web Store
         public const string FIREFOX_EXT_ID = "pollyit-dlm@pollyit.local";
         public const string FIREFOX_SELF_EXT_ID = "pollyit-dlm-self@pollyit.local";
         public const string NATIVE_HOST_NAME = "com.pollyit.dlm";
@@ -79,7 +81,7 @@ namespace PollyITSetup
         private string installDir = "";
         private bool createDesktop = true;
         private bool createStartMenu = true;
-        private bool launchOnStartup = false;
+        private bool launchOnStartup = true;
         private bool openExtFolder = false;
 
         private ExistingInstallInfo existingInstall;
@@ -981,6 +983,9 @@ namespace PollyITSetup
         {
             var res = new ExtScanResult();
             res.Ids.Add(Program.FIXED_EXT_ID);
+            res.Ids.Add(Program.EDGE_STORE_EXT_ID);
+            if (!string.IsNullOrEmpty(Program.CHROME_STORE_EXT_ID))
+                res.Ids.Add(Program.CHROME_STORE_EXT_ID);
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var roots = new[]
             {
@@ -1001,6 +1006,7 @@ namespace PollyITSetup
                     {
                         string text = File.ReadAllText(pref, Encoding.UTF8);
                         if (text.IndexOf(Program.FIXED_EXT_ID, StringComparison.OrdinalIgnoreCase) >= 0
+                            || text.IndexOf(Program.EDGE_STORE_EXT_ID, StringComparison.OrdinalIgnoreCase) >= 0
                             || text.IndexOf("polly it download manager", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
                             matched = true;
@@ -1069,6 +1075,30 @@ namespace PollyITSetup
                     if (k != null) k.SetValue("", ffManifest, RegistryValueKind.String);
             }
             catch { }
+
+            RegisterStoreAutoInstallExtensions();
+        }
+
+        private static void RegisterStoreAutoInstallExtensions()
+        {
+            if (!string.IsNullOrEmpty(Program.EDGE_STORE_EXT_ID))
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Edge\Extensions\" + Program.EDGE_STORE_EXT_ID))
+                        if (k != null) k.SetValue("update_url", "https://edge.microsoft.com/extensionwebstorebase/v1/crx", RegistryValueKind.String);
+                }
+                catch { }
+            }
+            if (!string.IsNullOrEmpty(Program.CHROME_STORE_EXT_ID))
+            {
+                try
+                {
+                    using (RegistryKey k = Registry.CurrentUser.CreateSubKey(@"Software\Google\Chrome\Extensions\" + Program.CHROME_STORE_EXT_ID))
+                        if (k != null) k.SetValue("update_url", "https://clients2.google.com/service/update2/crx", RegistryValueKind.String);
+                }
+                catch { }
+            }
         }
 
         private static void UnregisterNativeMessaging()
@@ -1079,9 +1109,14 @@ namespace PollyITSetup
                 @"Software\Microsoft\Edge\NativeMessagingHosts\" + Program.NATIVE_HOST_NAME,
                 @"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\" + Program.NATIVE_HOST_NAME,
                 @"Software\Mozilla\NativeMessagingHosts\" + Program.NATIVE_HOST_NAME,
+                @"Software\Microsoft\Edge\Extensions\" + Program.EDGE_STORE_EXT_ID,
             })
             {
                 try { Registry.CurrentUser.DeleteSubKeyTree(root, false); } catch { }
+            }
+            if (!string.IsNullOrEmpty(Program.CHROME_STORE_EXT_ID))
+            {
+                try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Google\Chrome\Extensions\" + Program.CHROME_STORE_EXT_ID, false); } catch { }
             }
         }
 
@@ -1132,6 +1167,10 @@ namespace PollyITSetup
                 "sh.Run \"reg delete \"\"HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\" + Program.NATIVE_HOST_NAME + "\"\" /f\", 0, True",
                 "sh.Run \"reg delete \"\"HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\" + Program.NATIVE_HOST_NAME + "\"\" /f\", 0, True",
                 "sh.Run \"reg delete \"\"HKCU\\Software\\Mozilla\\NativeMessagingHosts\\" + Program.NATIVE_HOST_NAME + "\"\" /f\", 0, True",
+                "sh.Run \"reg delete \"\"HKCU\\Software\\Microsoft\\Edge\\Extensions\\" + Program.EDGE_STORE_EXT_ID + "\"\" /f\", 0, True",
+                !string.IsNullOrEmpty(Program.CHROME_STORE_EXT_ID)
+                    ? "sh.Run \"reg delete \"\"HKCU\\Software\\Google\\Chrome\\Extensions\\" + Program.CHROME_STORE_EXT_ID + "\"\" /f\", 0, True"
+                    : "'",
                 "If fso.FolderExists(\"" + instEsc + "\") Then fso.DeleteFolder \"" + instEsc + "\", True",
                 "If fso.FolderExists(\"" + instEsc + "\") Then sh.Run \"cmd /c rmdir /S /Q \"\"" + instEsc + "\"\"\", 0, True",
                 "MsgBox \"" + Program.APP_NAME + " has been successfully uninstalled.\", vbInformation, \"Uninstall Complete\"",
@@ -1214,7 +1253,7 @@ namespace PollyITSetup
                 {
                     if (k == null) return;
                     if (enabled && !string.IsNullOrEmpty(exePath))
-                        k.SetValue(Program.APP_NAME, "\"" + exePath + "\"", RegistryValueKind.String);
+                        k.SetValue(Program.APP_NAME, "\"" + exePath + "\" --minimized", RegistryValueKind.String);
                     else
                         try { k.DeleteValue(Program.APP_NAME, false); } catch { }
                 }

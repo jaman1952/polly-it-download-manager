@@ -153,7 +153,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "bridge_enabled": True,
     "intercept_all_downloads": True,
     "first_priority_capture": True,
-    "launch_on_startup": False,
+    "launch_on_startup": True,
     "start_minimized": False,
     "minimize_to_tray": True,
     "close_to_tray": True,
@@ -234,6 +234,21 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 
 
+def is_windows_startup_enabled() -> bool:
+    """Return True if the HKCU Windows Run startup entry exists."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+            return True
+    except Exception:
+        return False
+
+
 def set_windows_startup(enabled: bool) -> None:
     """Register or unregister Polly IT Download Manager in Windows HKCU Run key."""
     if sys.platform != "win32":
@@ -244,7 +259,7 @@ def set_windows_startup(enabled: bool) -> None:
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                cmd = f'"{sys.executable}"' if IS_FROZEN else f'"{sys.executable}" "{BASE_DIR / "main.py"}"'
+                cmd = f'"{sys.executable}" --minimized' if IS_FROZEN else f'"{sys.executable}" "{BASE_DIR / "main.py"}" --minimized'
                 winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:

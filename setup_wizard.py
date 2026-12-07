@@ -17,6 +17,8 @@ APP_NAME = "Polly IT Download Manager"
 APP_VERSION = "2.1.1"
 EXE_NAME = "PollyITDownloadManager.exe"
 FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm"
+EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob"
+CHROME_STORE_EXT_ID = ""  # Set after publishing on Chrome Web Store
 FIREFOX_EXT_ID = "pollyit-dlm@pollyit.local"
 FIREFOX_SELF_EXT_ID = "pollyit-dlm-self@pollyit.local"
 NATIVE_HOST_NAME = "com.pollyit.dlm"
@@ -84,7 +86,7 @@ def detect_installed_extension_ids() -> dict:
                     if not isinstance(info, dict):
                         continue
                     man_name = ((info.get("manifest") or {}).get("name") or "")
-                    if eid == FIXED_EXT_ID or "polly it download manager" in man_name.lower():
+                    if eid in (FIXED_EXT_ID, EDGE_STORE_EXT_ID) or "polly it download manager" in man_name.lower():
                         if eid not in found_ids:
                             found_ids.append(eid)
                         matched_this = True
@@ -96,7 +98,10 @@ def detect_installed_extension_ids() -> dict:
 
 
 def _register_native_messaging(install_dir: Path, exe_path: Path, ext_ids: list[str] | None = None) -> None:
-    ids = list(dict.fromkeys([FIXED_EXT_ID] + (ext_ids or [])))
+    base_ids = [FIXED_EXT_ID, EDGE_STORE_EXT_ID]
+    if CHROME_STORE_EXT_ID:
+        base_ids.append(CHROME_STORE_EXT_ID)
+    ids = list(dict.fromkeys(base_ids + (ext_ids or [])))
     cr_manifest = install_dir / "native_host_chromium.json"
     ff_manifest = install_dir / "native_host_firefox.json"
     cr_manifest.write_text(
@@ -134,6 +139,13 @@ def _register_native_messaging(install_dir: Path, exe_path: Path, ext_ids: list[
 
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}") as k:
             winreg.SetValueEx(k, "", 0, winreg.REG_SZ, str(ff_manifest))
+
+        if EDGE_STORE_EXT_ID:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\Edge\Extensions\{EDGE_STORE_EXT_ID}") as k:
+                winreg.SetValueEx(k, "update_url", 0, winreg.REG_SZ, "https://edge.microsoft.com/extensionwebstorebase/v1/crx")
+        if CHROME_STORE_EXT_ID:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Google\Chrome\Extensions\{CHROME_STORE_EXT_ID}") as k:
+                winreg.SetValueEx(k, "update_url", 0, winreg.REG_SZ, "https://clients2.google.com/service/update2/crx")
     except Exception:
         pass
 
@@ -144,12 +156,16 @@ def _unregister_native_messaging() -> None:
     try:
         import winreg
 
-        for reg_root in (
+        keys = [
             rf"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}",
             rf"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}",
             rf"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{NATIVE_HOST_NAME}",
             rf"Software\Mozilla\NativeMessagingHosts\{NATIVE_HOST_NAME}",
-        ):
+            rf"Software\Microsoft\Edge\Extensions\{EDGE_STORE_EXT_ID}",
+        ]
+        if CHROME_STORE_EXT_ID:
+            keys.append(rf"Software\Google\Chrome\Extensions\{CHROME_STORE_EXT_ID}")
+        for reg_root in keys:
             try:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, reg_root)
             except OSError:
@@ -260,7 +276,9 @@ def _register_uninstall(install_dir: Path, icon_path: Path, exe_size_kb: int) ->
         f'sh.Run "reg delete ""HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"" /f", 0, True\r\n'
         f'sh.Run "reg delete ""HKCU\\Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"" /f", 0, True\r\n'
         f'sh.Run "reg delete ""HKCU\\Software\\Mozilla\\NativeMessagingHosts\\{NATIVE_HOST_NAME}"" /f", 0, True\r\n'
-        f'If fso.FolderExists("{inst_escaped}") Then fso.DeleteFolder "{inst_escaped}", True\r\n'
+        f'sh.Run "reg delete ""HKCU\\Software\\Microsoft\\Edge\\Extensions\\{EDGE_STORE_EXT_ID}"" /f", 0, True\r\n'
+        + (f'sh.Run "reg delete ""HKCU\\Software\\Google\\Chrome\\Extensions\\{CHROME_STORE_EXT_ID}"" /f", 0, True\r\n' if CHROME_STORE_EXT_ID else "")
+        + f'If fso.FolderExists("{inst_escaped}") Then fso.DeleteFolder "{inst_escaped}", True\r\n'
         f'If fso.FolderExists("{inst_escaped}") Then sh.Run "cmd /c rmdir /S /Q ""{inst_escaped}""", 0, True\r\n'
         f'MsgBox "{APP_NAME} has been successfully uninstalled.", vbInformation, "Uninstall Complete"\r\n'
         'fso.DeleteFile WScript.ScriptFullName, True\r\n',
@@ -297,7 +315,7 @@ def _register_startup(exe_path: Path, enabled: bool) -> None:
         key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{exe_path}"')
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{exe_path}" --minimized')
             else:
                 try:
                     winreg.DeleteValue(key, APP_NAME)
@@ -343,7 +361,7 @@ class ModernSetupWizard(tk.Tk):
         ).exists()
         self.desktop_var = tk.BooleanVar(value=desktop_exists if self.existing_install else True)
         self.startmenu_var = tk.BooleanVar(value=start_exists if self.existing_install else True)
-        self.startup_var = tk.BooleanVar(value=_is_startup_registered() if self.existing_install else False)
+        self.startup_var = tk.BooleanVar(value=_is_startup_registered() if self.existing_install else True)
         self.launch_var = tk.BooleanVar(value=True)
         self.open_ext_var = tk.BooleanVar(value=False)
         self._installed_exe: Path | None = None

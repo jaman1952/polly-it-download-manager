@@ -16,12 +16,12 @@ A fast, lightweight, multi-threaded desktop download manager for Windows inspire
 
 ## Download & Install
 
-Pre-built Windows installers and packages are published on the [GitHub Releases](https://github.com/jaman1952/polly-it-download-manager/releases) page:
+Pre-built Windows installers and packages are published on the [GitHub Releases](https://github.com/jaman1952/polly-it-download-manager/releases/latest) page (direct download links below):
 
-- `Polly_IT_Download_Manager_Setup.exe` — Windows Setup Wizard (recommended)
-- `PollyITDownloadManager.exe` — Portable standalone executable
+- **[Polly_IT_Download_Manager_Setup.exe](https://github.com/jaman1952/polly-it-download-manager/releases/latest/download/Polly_IT_Download_Manager_Setup.exe)** — Windows Setup Wizard (recommended)
+- **[PollyITDownloadManager.exe](https://github.com/jaman1952/polly-it-download-manager/releases/latest/download/PollyITDownloadManager.exe)** — Portable standalone executable
 - **Microsoft Edge Extension:** [Install from Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/polly-it-download-manager/adhfnkeapaimlkfndoaeonkkbbhpdlob)
-- **Firefox Extension:** [Install PIDM Integration from Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/) (or `pollyit_firefox.xpi`)
+- **Firefox Extension:** [Install PIDM Integration from Mozilla Add-ons](https://addons.mozilla.org/en-US/firefox/addon/pidm-integration/) (or [`pollyit_firefox.xpi`](https://github.com/jaman1952/polly-it-download-manager/releases/latest/download/pollyit_firefox.xpi))
 
 > **Note for Windows SmartScreen / Smart App Control:** Unsigned community builds may trigger a Windows warning until code-signing approval is active. You can always verify the source code here and run directly via Python below.
 

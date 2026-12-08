@@ -547,10 +547,10 @@ namespace PollyITSetup
             var hdr = new Label
             {
                 Text = hdrText,
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
+                Font = new Font("Segoe UI", 11.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(15, 23, 42),
-                Location = new Point(22, 24),
-                Size = new Size(406, 28)
+                Location = new Point(22, 20),
+                Size = new Size(406, 48)
             };
             contentPanel.Controls.Add(hdr);
 
@@ -558,14 +558,14 @@ namespace PollyITSetup
             {
                 Text = "Preparing...",
                 ForeColor = Color.FromArgb(71, 85, 105),
-                Location = new Point(22, 74),
+                Location = new Point(22, 78),
                 Size = new Size(402, 24)
             };
             contentPanel.Controls.Add(statusLabel);
 
             progressBar = new ProgressBar
             {
-                Location = new Point(22, 104),
+                Location = new Point(22, 108),
                 Size = new Size(402, 22),
                 Minimum = 0,
                 Maximum = 100,
@@ -745,14 +745,74 @@ namespace PollyITSetup
             }));
         }
 
+        private static void StopRunningInstances()
+        {
+            string procBase = Path.GetFileNameWithoutExtension(Program.EXE_NAME);
+            for (int attempt = 0; attempt < 8; attempt++)
+            {
+                Process[] procs = Process.GetProcessesByName(procBase);
+                if (procs.Length == 0)
+                    break;
+                foreach (Process p in procs)
+                {
+                    try { p.Kill(); p.WaitForExit(1500); } catch { }
+                    try { p.Dispose(); } catch { }
+                }
+                RunHidden("taskkill.exe", "/F /T /IM " + Program.EXE_NAME);
+                Thread.Sleep(250);
+            }
+        }
+
+        private static void MoveOrDeleteRuntime(string installDir, List<string> staleTrash)
+        {
+            if (!Directory.Exists(installDir)) return;
+            string oldExe = Path.Combine(installDir, Program.EXE_NAME);
+            if (File.Exists(oldExe))
+            {
+                try { File.SetAttributes(oldExe, FileAttributes.Normal); } catch { }
+                try
+                {
+                    File.Delete(oldExe);
+                }
+                catch
+                {
+                    string movedExe = Path.Combine(Path.GetTempPath(), "pollyit_old_exe_" + Guid.NewGuid().ToString("N") + ".bak");
+                    try
+                    {
+                        File.Move(oldExe, movedExe);
+                        staleTrash.Add(movedExe);
+                    }
+                    catch { }
+                }
+            }
+            string oldInternal = Path.Combine(installDir, "_internal");
+            if (Directory.Exists(oldInternal))
+            {
+                try
+                {
+                    Directory.Delete(oldInternal, true);
+                }
+                catch
+                {
+                    string movedDir = Path.Combine(Path.GetTempPath(), "pollyit_old_int_" + Guid.NewGuid().ToString("N"));
+                    try
+                    {
+                        Directory.Move(oldInternal, movedDir);
+                        staleTrash.Add(movedDir);
+                    }
+                    catch { }
+                }
+            }
+        }
+
         private void RunInstall()
         {
             string tmpArchive = Path.Combine(Path.GetTempPath(), "pollyit_payload_" + Guid.NewGuid().ToString("N") + ".tar.xz");
+            var staleTrash = new List<string>();
             try
             {
                 SetProgress(8, "Closing running instances...");
-                RunHidden("taskkill.exe", "/F /IM " + Program.EXE_NAME);
-                Thread.Sleep(450);
+                StopRunningInstances();
 
                 if (installMode == "fresh" && Directory.Exists(installDir) && existingInstall != null
                     && string.Equals(installDir, existingInstall.PathDir, StringComparison.OrdinalIgnoreCase))
@@ -761,13 +821,8 @@ namespace PollyITSetup
                     try { Directory.Delete(installDir, true); } catch { }
                 }
 
-                string oldInternal = Path.Combine(installDir, "_internal");
-                if (Directory.Exists(oldInternal))
-                {
-                    SetProgress(18, "Refreshing runtime libraries...");
-                    try { Directory.Delete(oldInternal, true); } catch { }
-                }
-
+                SetProgress(18, "Refreshing runtime libraries...");
+                MoveOrDeleteRuntime(installDir, staleTrash);
                 Directory.CreateDirectory(installDir);
 
                 SetProgress(22, "Unpacking compressed application archive...");
@@ -804,21 +859,34 @@ namespace PollyITSetup
                 string tarExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
                 if (!File.Exists(tarExe)) tarExe = "tar.exe";
 
-                var psi = new ProcessStartInfo
+                int tarExit = 0;
+                string tarErr = "";
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
-                    FileName = tarExe,
-                    Arguments = "-xf \"" + tmpArchive + "\" -C \"" + installDir + "\"",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardError = true
-                };
-                using (Process proc = Process.Start(psi))
-                {
-                    string err = proc.StandardError.ReadToEnd();
-                    proc.WaitForExit();
-                    if (proc.ExitCode != 0)
-                        throw new InvalidOperationException("Archive extraction failed (" + proc.ExitCode + "): " + err);
+                    if (attempt > 0)
+                    {
+                        StopRunningInstances();
+                        MoveOrDeleteRuntime(installDir, staleTrash);
+                        Thread.Sleep(300);
+                    }
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = tarExe,
+                        Arguments = "-xf \"" + tmpArchive + "\" -C \"" + installDir + "\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardError = true
+                    };
+                    using (Process proc = Process.Start(psi))
+                    {
+                        tarErr = proc.StandardError.ReadToEnd();
+                        proc.WaitForExit();
+                        tarExit = proc.ExitCode;
+                    }
+                    if (tarExit == 0) break;
                 }
+                if (tarExit != 0)
+                    throw new InvalidOperationException("Archive extraction failed (" + tarExit + "): " + tarErr);
 
                 SetProgress(80, "Installing browser extensions & icons...");
                 installedExePath = Path.Combine(installDir, Program.EXE_NAME);
@@ -877,6 +945,15 @@ namespace PollyITSetup
             finally
             {
                 try { if (File.Exists(tmpArchive)) File.Delete(tmpArchive); } catch { }
+                foreach (string trash in staleTrash)
+                {
+                    try
+                    {
+                        if (File.Exists(trash)) File.Delete(trash);
+                        else if (Directory.Exists(trash)) Directory.Delete(trash, true);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -897,8 +974,7 @@ namespace PollyITSetup
                 catch { }
 
                 SetProgress(30, "Stopping running instances...");
-                RunHidden("taskkill.exe", "/F /IM " + Program.EXE_NAME);
-                Thread.Sleep(450);
+                StopRunningInstances();
 
                 SetProgress(55, "Removing shortcuts, startup & browser native host...");
                 TryDeleteFile(GetDesktopShortcutPath());

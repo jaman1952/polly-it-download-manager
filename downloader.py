@@ -1679,8 +1679,13 @@ class DownloadTask:
             if len(stream_meta) == 1:
                 conns_per = [num_conns]
             else:
-                # Split connections proportionally (at least 1 for audio, rest for video)
-                a_conns = max(1, min(2, num_conns // 4)) if num_conns >= 2 else 1
+                # Audio stream is typically small (<10% of video); keep most connections on video
+                v_sz = max(1, stream_meta[0]["size"])
+                a_sz = stream_meta[1]["size"]
+                if num_conns >= 4 and a_sz >= v_sz * 0.35:
+                    a_conns = max(1, min(2, num_conns // 3))
+                else:
+                    a_conns = 1
                 v_conns = max(1, num_conns - a_conns)
                 conns_per = [v_conns, a_conns]
 
@@ -1720,39 +1725,16 @@ class DownloadTask:
         errors: list[Exception] = []
 
         def download_yt_seg(seg: dict) -> None:
-            start = seg["start"] + seg["downloaded"]
-            end = seg["end"]
-            if start > end:
-                return
             meta = stream_meta[seg["stream_idx"]]
-            seg_headers = dict(meta["headers"])
-            seg_headers["Range"] = f"bytes={start}-{end}"
-            mode = "ab" if seg["downloaded"] > 0 else "wb"
-            try:
-                t_sess, t_proxies = build_session_and_proxies(meta["url"], settings)
-                with t_sess.get(
-                    meta["url"],
-                    headers=seg_headers,
-                    stream=True,
-                    allow_redirects=True,
-                    timeout=timeout,
-                    proxies=t_proxies,
-                ) as resp:
-                    resp.raise_for_status()
-                    if resp.status_code != 206 and mode == "ab":
-                        mode = "wb"
-                        seg["downloaded"] = 0
-                    with open(seg["file"], mode) as f:
-                        for chunk in resp.iter_content(chunk_size=32768):
-                            if self._stop_event.is_set():
-                                return
-                            if chunk:
-                                f.write(chunk)
-                                seg["downloaded"] += len(chunk)
-                                self._record_bytes(len(chunk))
-            except Exception as exc:
-                if not self._stop_event.is_set():
-                    errors.append(exc)
+            # Keep-alive <=8 MiB sub-ranges prevent googlevideo.com's >10 MB single-Range throttle (~0.4 MB/s -> 70+ MB/s)
+            self._download_segment_ranges(
+                seg=seg,
+                url=meta["url"],
+                headers=meta["headers"],
+                settings=settings,
+                sub_range_bytes=8 * 1024 * 1024,
+                errors=errors,
+            )
 
         with ThreadPoolExecutor(max_workers=max(1, len(self.item.segments))) as pool:
             futures = [pool.submit(download_yt_seg, seg) for seg in self.item.segments]
@@ -1910,6 +1892,7 @@ class DownloadTask:
             ydl_headers["Referer"] = self.item.referer
         if self.item.cookies:
             ydl_headers["Cookie"] = self.item.cookies
+        ytdlp_conns = resolve_max_connections(self.item.url, self.item.connections, settings)
         ydl_opts = {
             "outtmpl": outtmpl,
             "format": fmt_spec,
@@ -1921,7 +1904,10 @@ class DownloadTask:
             "noplaylist": True,
             "socket_timeout": 8,
             "retries": 2,
-            "fragment_retries": 2,
+            "fragment_retries": 3,
+            "http_chunk_size": 8 * 1024 * 1024,
+            "concurrent_fragment_downloads": min(16, max(4, ytdlp_conns)),
+            "buffersize": 262144,
         }
         _apply_ytdlp_runtime_opts(ydl_opts)
         if ffmpeg_path:
@@ -2129,8 +2115,8 @@ class DownloadTask:
             self.item.etag = resp.headers.get("ETag") or self.item.etag
             self.item.last_modified = resp.headers.get("Last-Modified") or self.item.last_modified
 
-            with open(part_path, mode) as f:
-                for chunk in resp.iter_content(chunk_size=65536):
+            with open(part_path, mode, buffering=1024 * 1024) as f:
+                for chunk in resp.iter_content(chunk_size=262144):
                     if self._stop_event.is_set():
                         return
                     if chunk:
@@ -2147,6 +2133,91 @@ class DownloadTask:
             self.item.total_size = os.path.getsize(dest)
         self.item.downloaded_size = self.item.total_size
         self.item.status = "Complete"
+
+    def _download_segment_ranges(
+        self,
+        seg: dict,
+        url: str,
+        headers: dict,
+        settings: dict,
+        auth: tuple[str, str] | None = None,
+        sub_range_bytes: int = 8 * 1024 * 1024,
+        errors: list[Exception] | None = None,
+    ) -> None:
+        """Stream a byte-range segment using persistent keep-alive sub-ranges to avoid CDN throttling."""
+        if seg["start"] + seg["downloaded"] > seg["end"]:
+            return
+        timeout = max(5, int(settings.get("connection_timeout") or 30))
+        mode = "ab" if seg["downloaded"] > 0 else "wb"
+        try:
+            t_sess, t_proxies = build_session_and_proxies(url, settings)
+            with open(seg["file"], mode, buffering=1024 * 1024) as f:
+                while not self._stop_event.is_set():
+                    cur = seg["start"] + seg["downloaded"]
+                    if cur > seg["end"]:
+                        break
+                    sub_end = (
+                        min(seg["end"], cur + sub_range_bytes - 1)
+                        if sub_range_bytes > 0
+                        else seg["end"]
+                    )
+                    last_exc: Exception | None = None
+                    for attempt in range(3):
+                        if self._stop_event.is_set():
+                            f.flush()
+                            return
+                        cur = seg["start"] + seg["downloaded"]
+                        if cur > sub_end:
+                            last_exc = None
+                            break
+                        seg_headers = dict(headers)
+                        seg_headers["Range"] = f"bytes={cur}-{sub_end}"
+                        try:
+                            with t_sess.get(
+                                url,
+                                headers=seg_headers,
+                                stream=True,
+                                allow_redirects=True,
+                                timeout=timeout,
+                                proxies=t_proxies,
+                                auth=auth,
+                            ) as resp:
+                                resp.raise_for_status()
+                                if resp.status_code != 206 and not (cur == 0 and resp.status_code == 200):
+                                    raise RuntimeError(
+                                        f"Expected HTTP 206 Partial Content for range {cur}-{sub_end}, got {resp.status_code}"
+                                    )
+                                sub_limit = sub_end + 1
+                                for chunk in resp.iter_content(chunk_size=262144):
+                                    if self._stop_event.is_set():
+                                        f.flush()
+                                        return
+                                    if not chunk:
+                                        continue
+                                    rem = sub_limit - (seg["start"] + seg["downloaded"])
+                                    if rem <= 0:
+                                        break
+                                    if len(chunk) > rem:
+                                        chunk = chunk[:rem]
+                                    f.write(chunk)
+                                    seg["downloaded"] += len(chunk)
+                                    self._record_bytes(len(chunk))
+                            if seg["start"] + seg["downloaded"] <= sub_end:
+                                raise RuntimeError(
+                                    f"Incomplete range read ({seg['start'] + seg['downloaded']}/{sub_end})"
+                                )
+                            last_exc = None
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if self._stop_event.is_set() or attempt >= 2:
+                                raise
+                            time.sleep(0.2 * (attempt + 1))
+                    if last_exc is not None:
+                        raise last_exc
+        except Exception as exc:
+            if not self._stop_event.is_set() and errors is not None:
+                errors.append(exc)
 
     def _download_segmented(
         self, headers: dict, auth: tuple[str, str] | None, settings: dict, num_conns: int
@@ -2181,42 +2252,19 @@ class DownloadTask:
             self.item.downloaded_size = total_dl
 
         errors: list[Exception] = []
-        timeout = max(5, int(settings.get("connection_timeout") or 30))
+        url_l = self.item.url.lower()
+        sub_bytes = 8 * 1024 * 1024 if ("googlevideo.com" in url_l or "/videoplayback" in url_l) else 16 * 1024 * 1024
 
         def download_segment(seg: dict) -> None:
-            start = seg["start"] + seg["downloaded"]
-            end = seg["end"]
-            if start > end:
-                return
-            seg_headers = dict(headers)
-            seg_headers["Range"] = f"bytes={start}-{end}"
-            mode = "ab" if seg["downloaded"] > 0 else "wb"
-            try:
-                t_sess, t_proxies = build_session_and_proxies(self.item.url, settings)
-                with t_sess.get(
-                    self.item.url,
-                    headers=seg_headers,
-                    stream=True,
-                    allow_redirects=True,
-                    timeout=timeout,
-                    proxies=t_proxies,
-                    auth=auth,
-                ) as resp:
-                    resp.raise_for_status()
-                    if resp.status_code != 206 and mode == "ab":
-                        mode = "wb"
-                        seg["downloaded"] = 0
-                    with open(seg["file"], mode) as f:
-                        for chunk in resp.iter_content(chunk_size=32768):
-                            if self._stop_event.is_set():
-                                return
-                            if chunk:
-                                f.write(chunk)
-                                seg["downloaded"] += len(chunk)
-                                self._record_bytes(len(chunk))
-            except Exception as exc:
-                if not self._stop_event.is_set():
-                    errors.append(exc)
+            self._download_segment_ranges(
+                seg=seg,
+                url=self.item.url,
+                headers=headers,
+                settings=settings,
+                auth=auth,
+                sub_range_bytes=sub_bytes,
+                errors=errors,
+            )
 
         with ThreadPoolExecutor(max_workers=num_conns) as pool:
             futures = [pool.submit(download_segment, seg) for seg in self.item.segments]
@@ -2269,8 +2317,8 @@ class DownloadTask:
 
         t_start = time.monotonic()
         last_emit = t_start
-        chunk_bytes = 1024 * 1024
-        with open(dest_path, "wb") as out_f:
+        chunk_bytes = 4 * 1024 * 1024
+        with open(dest_path, "wb", buffering=chunk_bytes) as out_f:
             for pf in part_files:
                 with open(pf, "rb") as part_f:
                     while True:

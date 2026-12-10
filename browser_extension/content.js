@@ -277,18 +277,66 @@
     });
   }
 
-  function fetchFormatsCached(mediaInfo, callback) {
+  function detectRichPageTitle(mediaEl) {
+    const rawDoc = (document.title || "").replace(/\s+/g, " ").trim();
+    const host = (window.location.hostname || "").toLowerCase();
+    if (/youtube\.com|youtu\.be/i.test(host)) {
+      return rawDoc;
+    }
+    const epRegex = /(?:\bS\d+\s*[-_.]?\s*E\d+\b|\bEp(?:isode)?\.?\s*\d+\b)/i;
+    const candidates = [];
+    if (mediaEl) {
+      candidates.push(
+        mediaEl.getAttribute("data-title") || "",
+        mediaEl.getAttribute("title") || "",
+        mediaEl.getAttribute("aria-label") || ""
+      );
+    }
+    if (!epRegex.test(rawDoc)) {
+      try {
+        const els = document.querySelectorAll(
+          "h1, .episode-title, .active, .selected, .current, [aria-current='true'], [aria-current='page']"
+        );
+        for (let i = 0; i < els.length && i < 25; i++) {
+          const t = (els[i].textContent || "").replace(/\s+/g, " ").trim();
+          if (t && t.length <= 90 && epRegex.test(t)) {
+            candidates.push(t);
+            break;
+          }
+        }
+      } catch {}
+    }
+    for (const c of candidates) {
+      const cleanC = c.replace(/\s+/g, " ").trim();
+      if (!cleanC || cleanC.length > 90) continue;
+      if (epRegex.test(cleanC)) {
+        if (!rawDoc) return cleanC;
+        if (cleanC.toLowerCase().includes(rawDoc.toLowerCase())) return cleanC;
+        const m = epRegex.exec(cleanC);
+        if (m && m[0] && !rawDoc.toLowerCase().includes(m[0].toLowerCase())) {
+          return `${rawDoc} - ${m[0].toUpperCase()}`;
+        }
+      }
+    }
+    return rawDoc;
+  }
+
+  function fetchFormatsCached(mediaInfo, callback, mediaEl = null) {
     const info = typeof mediaInfo === "string"
       ? { targetUrl: mediaInfo, mediaSrc: "", blobUrl: "" }
       : (mediaInfo || { targetUrl: window.location.href, mediaSrc: "", blobUrl: "" });
     const targetUrl = info.targetUrl || window.location.href;
-    const cacheKey = info.blobUrl || targetUrl;
+    const richTitle = detectRichPageTitle(mediaEl);
+    const cacheKey = `${info.blobUrl || targetUrl}|${info.mediaSrc || ""}|${richTitle}`;
+    const isDynamicStreamPage = Boolean(info.blobUrl) || (
+      targetUrl === window.location.href && !/youtube\.com|youtu\.be/i.test(window.location.hostname || "")
+    );
 
     if (!chrome.runtime || !chrome.runtime.id) {
       if (callback) callback({ ok: false, invalidated: true, data: null });
       return;
     }
-    if (formatCache.has(cacheKey)) {
+    if (!isDynamicStreamPage && formatCache.has(cacheKey)) {
       const cached = formatCache.get(cacheKey);
       if (Date.now() - cached.ts < 300000) {
         if (callback) callback({ ok: true, data: cached.data });
@@ -309,7 +357,7 @@
       const opts = resp?.data?.options;
       const hasHeights = Array.isArray(opts) && opts.some((o) => Number(o.height || 0) >= 144);
       const hasAnyOpts = Array.isArray(opts) && opts.length > 0;
-      if (resp?.ok && hasAnyOpts && (hasHeights || !/youtube\.com|youtu\.be/i.test(targetUrl))) {
+      if (!isDynamicStreamPage && resp?.ok && hasAnyOpts && (hasHeights || !/youtube\.com|youtu\.be/i.test(targetUrl))) {
         formatCache.set(cacheKey, { ts: Date.now(), data: resp.data });
       }
       waiters.forEach((cb) => cb(resp));
@@ -324,7 +372,7 @@
           type: "POLLY_GET_FORMATS",
           url: targetUrl,
           pageUrl: window.location.href,
-          pageTitle: document.title || "",
+          pageTitle: richTitle || document.title || "",
           mediaSrc: info.mediaSrc || "",
           blobMeta,
           pageData
@@ -509,7 +557,10 @@
 
       const lblSpan = document.createElement("span");
       lblSpan.style.cssText = "color:#0f172a;font-weight:500;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-      lblSpan.textContent = opt.label || "";
+      const optTitleText = (opt.explicit_title && opt.title) ? String(opt.title).trim() : "";
+      lblSpan.textContent = (optTitleText && optTitleText.toLowerCase() !== cleanTitle.toLowerCase())
+        ? `${opt.label || ""} — ${optTitleText}`
+        : (opt.label || "");
 
       leftSide.appendChild(badgeSpan);
       leftSide.appendChild(lblSpan);
@@ -526,8 +577,10 @@
       row.addEventListener("click", (ev) => {
         ev.stopPropagation();
         closeDropdown();
-        const cleanStem = cleanTitle.replace(/\.(mp4|webm|mov|mkv|m4v|avi|mp3|m4a|ogg|wav)$/i, "").trim() || "video";
-        const outFilename = `${cleanStem}.${opt.ext || "mp4"}`;
+        const optBase = (opt.title || opt.filename || "").trim();
+        const useTitle = (opt.explicit_title && optBase) ? optBase : (cleanTitle || optBase || "video");
+        const cleanStem = useTitle.replace(/\.(mp4|webm|mov|mkv|m4v|avi|mp3|m4a|ogg|wav)$/i, "").trim() || "video";
+        const outFilename = (opt.explicit_title && opt.filename) ? opt.filename : `${cleanStem}.${opt.ext || "mp4"}`;
         if (opt.is_blob && opt.blob_url) {
           chrome.runtime.sendMessage({
             type: "POLLY_SEND_BLOB_URL",
@@ -624,7 +677,7 @@
     function warmup() {
       const rect = mediaEl.getBoundingClientRect();
       if (isMediaVisibleEnough(rect)) {
-        fetchFormatsCached(getMediaInfo(mediaEl), null);
+        fetchFormatsCached(getMediaInfo(mediaEl), null, mediaEl);
       }
     }
 
@@ -761,7 +814,7 @@
             return;
           }
           renderDropdownMenu(menu, resp.data, freshInfo.targetUrl, pageUrl);
-        });
+        }, mediaEl);
       };
       loadFormats();
     });

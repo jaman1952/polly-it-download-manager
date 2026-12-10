@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
 import tkinter as tk
 from datetime import datetime
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable
 
@@ -40,7 +42,7 @@ from dialogs_settings import (  # noqa: F401 - re-exported for convenience
     bring_to_front,
     center_window,
 )
-from downloader import is_video_page_url, probe_url, resolve_site_auth
+from downloader import _is_generic_media_stem, is_video_page_url, probe_url, resolve_site_auth
 from grabber import crawl_site_links, expand_batch_url
 from storage import DownloadItem, GrabberProject
 
@@ -72,6 +74,7 @@ class AddUrlDialog(tk.Toplevel):
         self.on_submit = on_submit
         self._probed_info: dict = {}
         self._dir_manually_edited = False
+        self._name_manually_edited = False
         self._format_spec = initial_format_spec
 
         if not initial_url:
@@ -96,9 +99,11 @@ class AddUrlDialog(tk.Toplevel):
 
         ttk.Label(frame, text="File Name:").grid(row=1, column=0, sticky="w", pady=4)
         self.name_var = tk.StringVar(value=initial_filename)
-        ttk.Entry(frame, textvariable=self.name_var, width=58).grid(
+        name_entry = ttk.Entry(frame, textvariable=self.name_var, width=58)
+        name_entry.grid(
             row=1, column=1, columnspan=3, sticky="ew", padx=(8, 0), pady=4
         )
+        name_entry.bind("<Key>", lambda _e: setattr(self, "_name_manually_edited", True))
 
         ttk.Label(frame, text="Category:").grid(row=2, column=0, sticky="w", pady=4)
         cat_choices = get_category_names(self.settings)
@@ -271,7 +276,24 @@ class AddUrlDialog(tk.Toplevel):
         self._probed_info = info
         self.probe_btn.config(state="normal")
         fname = info.get("filename") or "downloaded_file"
-        if not self.name_var.get().strip() or self.name_var.get() == "downloaded_file":
+        cur_name = self.name_var.get().strip()
+        cur_stem = Path(cur_name).stem if cur_name else ""
+        probed_stem = Path(fname).stem
+        should_use_server = (
+            not self._name_manually_edited
+            and bool(fname)
+            and (
+                not cur_name
+                or _is_generic_media_stem(cur_stem)
+                or (bool(info.get("has_content_disposition")) and not _is_generic_media_stem(probed_stem))
+                or (
+                    not _is_generic_media_stem(probed_stem)
+                    and re.search(r"s\d+e\d+|ep(?:isode)?[\s._-]*\d+", probed_stem, re.I)
+                    and not re.search(r"s\d+e\d+|ep(?:isode)?[\s._-]*\d+", cur_stem, re.I)
+                )
+            )
+        )
+        if should_use_server:
             self.name_var.set(fname)
         cat = categorize_filename(self.name_var.get() or fname, self.settings)
         self.cat_var.set(cat)

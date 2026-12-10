@@ -268,7 +268,7 @@ class StorageManager:
                     total_size = ?, downloaded_size = ?, status = ?,
                     in_queue = ?, queue_name = ?, queue_order = ?, connections = ?,
                     last_try = ?, error_message = ?, supports_range = ?,
-                    segments_json = ?, format_spec = ?, description = ?,
+                    segments_json = ?, created_at = ?, format_spec = ?, description = ?,
                     referer = ?, auth_user = ?, auth_pass = ?, cookies = ?,
                     speed_limit_kbps = ?, etag = ?, last_modified = ?
                 WHERE id = ?
@@ -289,6 +289,7 @@ class StorageManager:
                     item.error_message,
                     1 if item.supports_range else 0,
                     json.dumps(item.segments),
+                    item.created_at,
                     item.format_spec,
                     item.description,
                     item.referer,
@@ -315,7 +316,7 @@ class StorageManager:
 
     def get_all_downloads(self) -> list[DownloadItem]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM downloads ORDER BY id DESC").fetchall()
+            rows = self._conn.execute("SELECT * FROM downloads ORDER BY COALESCE(created_at, 0) DESC, id DESC").fetchall()
         items: list[DownloadItem] = []
         for row in rows:
             keys = set(row.keys())

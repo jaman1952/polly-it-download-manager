@@ -93,21 +93,120 @@ def _ext_from_mime(mime: str) -> str:
     return guessed
 
 
+_GENERIC_MEDIA_STEMS = {
+    "downloaded_file",
+    "video",
+    "videoplayback",
+    "media",
+    "master",
+    "index",
+    "playlist",
+    "stream",
+    "streams",
+    "manifest",
+    "chunklist",
+    "file",
+    "download",
+    "watch",
+    "play",
+    "embed",
+    "player",
+    "output",
+    "clip",
+    "source",
+    "hd",
+    "sd",
+    "fhd",
+    "uhd",
+    "4k",
+    "2160p",
+    "1440p",
+    "1080p",
+    "720p",
+    "480p",
+    "360p",
+    "240p",
+    "audio",
+}
+
+
+def _is_generic_media_stem(stem: str) -> bool:
+    """Return True if filename stem is a generic/meaningless placeholder rather than a real title."""
+    s = (stem or "").strip().lower()
+    if not s or len(s) <= 2:
+        return True
+    if s in _GENERIC_MEDIA_STEMS:
+        return True
+    if re.fullmatch(r"[\d_-]+", s):
+        return True
+    if re.fullmatch(r"[0-9a-f]{12,}", s):
+        return True
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", s):
+        return True
+    if re.fullmatch(r"(?:index|master|playlist|chunklist|seg|segment|part|vid|v)[_-]?\d*", s):
+        return True
+    return False
+
+
+def _parse_content_disposition(cd: str) -> str:
+    """Extract clean decoded filename from a Content-Disposition header value."""
+    if not cd:
+        return ""
+    match_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^\s;\"']+)", cd)
+    if match_star:
+        return urllib.parse.unquote(match_star.group(1).strip('"\''))
+    match = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', cd)
+    if match:
+        return urllib.parse.unquote((match.group(1) or match.group(2) or "").strip('"\''))
+    return ""
+
+
+def _extract_query_filename(url: str) -> tuple[str, bool]:
+    """Return (filename_candidate, is_explicit) from signed URL query parameters."""
+    try:
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    except Exception:
+        return "", False
+
+    for key in (
+        "response-content-disposition",
+        "rscd",
+        "content-disposition",
+    ):
+        vals = qs.get(key)
+        if vals:
+            cd_name = _parse_content_disposition(urllib.parse.unquote_plus(vals[0]))
+            if cd_name:
+                return cd_name, True
+
+    for key in ("filename", "file", "name", "download", "dn", "attname"):
+        vals = qs.get(key)
+        if vals:
+            cand = os.path.basename(urllib.parse.unquote_plus(vals[0]).strip().strip('"\''))
+            if cand:
+                return cand, True
+
+    for key in ("title",):
+        vals = qs.get(key)
+        if vals:
+            cand = urllib.parse.unquote_plus(vals[0]).strip().strip('"\'')
+            if cand and not _is_generic_media_stem(cand):
+                return cand, False
+    return "", False
+
+
 def extract_filename_from_headers_or_url(headers: dict, url: str) -> str:
-    """Determine a clean filename from Content-Disposition, URL path, or Content-Type."""
+    """Determine a clean filename from Content-Disposition, query params, URL path, or Content-Type."""
     cd = headers.get("Content-Disposition") or headers.get("content-disposition") or ""
     ctype = headers.get("Content-Type") or headers.get("content-type") or ""
     media_ext = _MEDIA_MIME_TO_EXT.get(ctype.split(";")[0].strip().lower(), "")
 
-    name_cand = ""
-    if cd:
-        match_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^\s;]+)", cd)
-        if match_star:
-            name_cand = urllib.parse.unquote(match_star.group(1).strip('"\''))
-        if not name_cand:
-            match = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', cd)
-            if match:
-                name_cand = urllib.parse.unquote((match.group(1) or match.group(2) or "").strip('"\''))
+    name_cand = _parse_content_disposition(cd)
+    if not name_cand:
+        q_cand, _ = _extract_query_filename(url)
+        if q_cand:
+            name_cand = q_cand
 
     if not name_cand:
         parsed = urllib.parse.urlparse(url)
@@ -791,9 +890,43 @@ def _media_ext_from_url_or_mime(url: str, mime: str = "") -> str:
     return ""
 
 
+def _best_url_media_title(url: str, cd_filename: str = "", preferred_title: str = "") -> tuple[str, bool]:
+    """Return (best_title_stem, is_explicit_server_title) from Content-Disposition, query params, or URL path."""
+    if cd_filename:
+        cd_clean = _sanitize_filename(cd_filename)
+        cd_stem = Path(cd_clean).stem
+        if not _is_generic_media_stem(cd_stem):
+            return cd_stem, True
+
+    q_cand, q_explicit = _extract_query_filename(url)
+    if q_cand:
+        q_clean = _sanitize_filename(q_cand)
+        q_stem = Path(q_clean).stem or q_clean
+        if not _is_generic_media_stem(q_stem):
+            return q_stem, bool(q_explicit)
+
+    parsed = urllib.parse.urlparse(url)
+    path_parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+    if path_parts:
+        leaf = _sanitize_filename(path_parts[-1])
+        leaf_stem = Path(leaf).stem
+        if not _is_generic_media_stem(leaf_stem):
+            return leaf_stem, True
+        # Check meaningful parent folder name when leaf is generic (e.g. /Tip Toe-S1E1-1080P/master.m3u8)
+        for parent in reversed(path_parts[:-1]):
+            p_clean = _sanitize_filename(parent)
+            if not _is_generic_media_stem(p_clean):
+                return p_clean, False
+
+    if preferred_title:
+        return _sanitize_filename(preferred_title), False
+    return "video", False
+
+
 def _build_sniffed_media_options(
     sniffed_streams: dict | list | None,
     exclude_urls: set[str] | None = None,
+    preferred_title: str = "",
 ) -> list[dict]:
     """Convert sniffed network media URLs (MP4/WebM/HLS/DASH) into downloadable dropdown options."""
     items: list[dict] = []
@@ -827,6 +960,10 @@ def _build_sniffed_media_options(
         seen.add(s_url)
         clen = int(entry.get("clen") or 0)
         sz_str = _fmt_size_mb(clen) if clen > 0 else ""
+        cd_fname = str(entry.get("cd_filename") or "").strip()
+        opt_title, opt_explicit = _best_url_media_title(
+            s_url, cd_filename=cd_fname, preferred_title=preferred_title
+        )
         if is_manifest:
             opts.append({
                 "label": "MP4 • HLS/DASH Stream",
@@ -834,6 +971,9 @@ def _build_sniffed_media_options(
                 "ext": "mp4",
                 "badge": "HD",
                 "size_str": "",
+                "title": opt_title,
+                "filename": f"{opt_title}.mp4",
+                "explicit_title": opt_explicit,
                 "direct_http_url": s_url,
                 "format_spec": "__YTDLP__",
             })
@@ -846,6 +986,9 @@ def _build_sniffed_media_options(
             "ext": ext_clean,
             "badge": "AUDIO" if is_audio else "HD",
             "size_str": sz_str,
+            "title": opt_title,
+            "filename": f"{opt_title}.{ext_clean}",
+            "explicit_title": opt_explicit,
             "direct_http_url": s_url,
             "format_spec": "__HTTP__",
         })
@@ -858,50 +1001,59 @@ def _probe_direct_media_option(
     cand_url: str,
     referer: str = "",
     preferred_title: str = "",
-) -> tuple[str, dict | None]:
-    """Probe a candidate HTTP(S) URL; return (clean_title, option_dict) if it is direct media or HLS/DASH."""
+) -> tuple[str, dict | None, bool]:
+    """Probe a candidate HTTP(S) URL; return (clean_title, option_dict, is_explicit) for direct media or HLS/DASH."""
     if not cand_url.startswith(("http://", "https://")):
-        return "", None
+        return "", None, False
     path_lower = urllib.parse.urlparse(cand_url).path.lower()
     ext_match = Path(path_lower).suffix
     if path_lower.endswith(_STREAM_MANIFEST_EXTS):
-        title = _sanitize_filename(preferred_title or Path(path_lower).stem or "video")
+        title, is_explicit = _best_url_media_title(cand_url, preferred_title=preferred_title)
         return title, {
             "label": "MP4 • HLS/DASH Stream",
             "height": 720,
             "ext": "mp4",
             "badge": "HD",
             "size_str": "",
+            "title": title,
+            "filename": f"{title}.mp4",
+            "explicit_title": is_explicit,
             "direct_http_url": cand_url,
             "format_spec": "__YTDLP__",
-        }
+        }, is_explicit
 
     info = probe_url(cand_url, timeout=6, referer=referer)
     ctype = str(info.get("content_type") or "").lower()
     is_manifest_ct = ("mpegurl" in ctype) or ("dash+xml" in ctype)
     if is_manifest_ct:
-        title = _sanitize_filename(preferred_title or "video")
+        cd_hint = info.get("filename") if info.get("has_content_disposition") else ""
+        title, is_explicit = _best_url_media_title(cand_url, cd_filename=cd_hint or "", preferred_title=preferred_title)
         return title, {
             "label": "MP4 • HLS/DASH Stream",
             "height": 720,
             "ext": "mp4",
             "badge": "HD",
             "size_str": "",
+            "title": title,
+            "filename": f"{title}.mp4",
+            "explicit_title": is_explicit,
             "direct_http_url": cand_url,
             "format_spec": "__YTDLP__",
-        }
+        }, is_explicit
 
     is_media_ct = ctype.startswith(("video/", "audio/"))
     is_oct_media = (ctype == "application/octet-stream" or not ctype) and ext_match in _DIRECT_MEDIA_EXTS
     if not (is_media_ct or is_oct_media or (ext_match in _DIRECT_MEDIA_EXTS and not ctype.startswith("text/"))):
-        return "", None
+        return "", None, False
 
     ext_clean = _media_ext_from_url_or_mime(cand_url, ctype) or ext_match.lstrip(".") or "mp4"
-    fname = info.get("filename") or f"video.{ext_clean}"
-    stem = Path(fname).stem
-    if preferred_title and stem in ("downloaded_file", "video", "videoplayback", "media"):
-        stem = preferred_title
-    title = _sanitize_filename(stem or "video")
+    cd_hint = info.get("filename") if info.get("has_content_disposition") else ""
+    title, is_explicit = _best_url_media_title(cand_url, cd_filename=cd_hint or "", preferred_title=preferred_title)
+    if not is_explicit and info.get("filename"):
+        probed_stem = Path(str(info["filename"])).stem
+        if not _is_generic_media_stem(probed_stem):
+            title = _sanitize_filename(probed_stem)
+            is_explicit = True
     sz_str = _fmt_size_mb(info.get("total_size"))
     is_audio = ctype.startswith("audio/") or ext_clean in ("mp3", "m4a", "ogg", "wav", "aac", "opus", "weba")
     return title, {
@@ -910,9 +1062,12 @@ def _probe_direct_media_option(
         "ext": ext_clean,
         "badge": "AUDIO" if is_audio else "HD",
         "size_str": sz_str,
+        "title": title,
+        "filename": f"{title}.{ext_clean}",
+        "explicit_title": is_explicit,
         "direct_http_url": cand_url,
         "format_spec": "__HTTP__",
-    }
+    }, is_explicit
 
 
 def get_video_formats(
@@ -961,12 +1116,13 @@ def get_video_formats(
         seen_direct: set[str] = set()
         direct_opts: list[dict] = []
         resolved_title = clean_page_title or "video"
+        explicit_server_title = ""
 
         for cand in (media_src, url):
             cand_clean = (cand or "").strip()
             if not cand_clean or cand_clean in seen_direct:
                 continue
-            t_cand, opt_cand = _probe_direct_media_option(
+            t_cand, opt_cand, is_exp = _probe_direct_media_option(
                 cand_clean,
                 referer=page_url or url,
                 preferred_title=clean_page_title,
@@ -974,10 +1130,35 @@ def get_video_formats(
             if opt_cand:
                 seen_direct.add(cand_clean)
                 direct_opts.append(opt_cand)
-                if t_cand and not clean_page_title:
+                if t_cand and is_exp and not explicit_server_title:
+                    explicit_server_title = t_cand
+                    resolved_title = t_cand
+                elif t_cand and not clean_page_title:
                     resolved_title = t_cand
 
-        sniffed_opts = _build_sniffed_media_options(sniffed_streams, exclude_urls=seen_direct)
+        sniffed_opts = _build_sniffed_media_options(
+            sniffed_streams, exclude_urls=seen_direct, preferred_title=resolved_title
+        )
+        if (
+            not explicit_server_title
+            and not direct_opts
+            and sniffed_opts
+            and sniffed_opts[0].get("format_spec") == "__HTTP__"
+            and not sniffed_opts[0].get("explicit_title")
+        ):
+            _, opt_probed, exp_probed = _probe_direct_media_option(
+                sniffed_opts[0]["direct_http_url"],
+                referer=page_url or url,
+                preferred_title=resolved_title,
+            )
+            if opt_probed and exp_probed:
+                sniffed_opts[0] = opt_probed
+        if not explicit_server_title:
+            for s_opt in sniffed_opts:
+                if s_opt.get("explicit_title") and s_opt.get("title"):
+                    explicit_server_title = str(s_opt["title"])
+                    resolved_title = explicit_server_title
+                    break
         combined_non_yt = direct_opts + blob_opts + sniffed_opts
         # If the URL itself is a direct video/audio file, or we already captured concrete media on this page,
         # return immediately unless there are no direct/blob captures yet and yt-dlp might extract better formats.
@@ -1326,8 +1507,13 @@ def probe_url(
                 total_val = 0
         accept_ranges = hdrs.get("Accept-Ranges", "").lower() == "bytes" or r_obj.status_code == 206
         filename = extract_filename_from_headers_or_url(hdrs, r_obj.url)
+        has_cd = bool(_parse_content_disposition(hdrs.get("Content-Disposition") or hdrs.get("content-disposition") or ""))
+        if not has_cd:
+            _, q_exp = _extract_query_filename(r_obj.url)
+            has_cd = q_exp
         return {
             "filename": filename,
+            "has_content_disposition": has_cd,
             "total_size": total_val,
             "supports_range": accept_ranges and total_val > 0,
             "is_video": ctype.startswith(("video/", "audio/")),
@@ -1648,7 +1834,12 @@ class DownloadTask:
         if total_bytes <= 0:
             return False
 
-        title = _sanitize_filename(info.get("title") or "video")
+        yt_title_raw = str(info.get("title") or "").strip()
+        item_stem = Path(self.item.filename or "").stem
+        if item_stem and (not yt_title_raw or _is_generic_media_stem(yt_title_raw)):
+            title = _sanitize_filename(item_stem)
+        else:
+            title = _sanitize_filename(yt_title_raw or item_stem or "video")
         if want_mp3:
             ext_out = "mp3"
         elif len(stream_meta) == 2:
@@ -1958,7 +2149,9 @@ class DownloadTask:
             return info_res
 
         def _extract_and_dl(opts: dict) -> None:
-            with yt_dlp.YoutubeDL(opts) as ydl:
+            run_opts = dict(opts)
+            item_stem = Path(self.item.filename or "").stem
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
                 info = ydl.extract_info(self.item.url, download=True)
                 if info:
                     prepared = ydl.prepare_filename(info)
@@ -1966,6 +2159,19 @@ class DownloadTask:
                     base_target = os.path.splitext(prepared)[0] + ext_target
                     final_path = base_target if os.path.exists(base_target) else prepared
                     if os.path.exists(final_path):
+                        yt_stem = Path(final_path).stem
+                        if (
+                            item_stem
+                            and not is_video_page_url(self.item.url)
+                            and _is_generic_media_stem(yt_stem)
+                            and not _is_generic_media_stem(item_stem)
+                        ):
+                            desired = unique_filepath(self.item.save_dir, f"{_sanitize_filename(item_stem)}{Path(final_path).suffix or ext_target}")
+                            try:
+                                shutil.move(final_path, desired)
+                                final_path = desired
+                            except OSError:
+                                pass
                         self.item.filename = os.path.basename(final_path)
                         self.item.total_size = os.path.getsize(final_path)
                         self.item.downloaded_size = self.item.total_size
@@ -2062,7 +2268,12 @@ class DownloadTask:
             self.item.supports_range = info["supports_range"]
             self.item.etag = info.get("etag") or self.item.etag
             self.item.last_modified = info.get("last_modified") or self.item.last_modified
-            if not self.item.filename or self.item.filename == "downloaded_file":
+            cur_stem = Path(self.item.filename or "").stem
+            if (
+                not self.item.filename
+                or _is_generic_media_stem(cur_stem)
+                or (info.get("has_content_disposition") and info.get("filename") and not _is_generic_media_stem(Path(info["filename"]).stem))
+            ):
                 self.item.filename = info["filename"]
                 self.item.category = categorize_filename(self.item.filename, settings)
             elif not os.path.splitext(self.item.filename)[1] and info.get("content_type"):

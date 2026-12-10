@@ -8,6 +8,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import time
 import tkinter as tk
 import webbrowser
 from datetime import datetime
@@ -137,7 +138,7 @@ class PollyITDownloadManager(tk.Tk):
         self._last_periodic_run: dict[str, float] = {}
         self._find_query = ""
         self._live_search = ""
-        self._sort_key = "id"
+        self._sort_key = "last_try"
         self._sort_reverse = True
         self._categories_visible = bool(self.settings.get("categories_visible", True))
         self._toolbar_visible = bool(self.settings.get("toolbar_visible", True))
@@ -729,7 +730,18 @@ class PollyITDownloadManager(tk.Tk):
                     pw.after(700, pw.destroy)
 
         for item in completed_items:
+            if item.status == "Complete":
+                item.created_at = max(float(item.created_at or 0.0), time.time())
+                self.storage.update_download(item)
+                updated = True
             self._on_download_completed(item)
+
+        if completed_items and self._sort_key in ("id", "last_try") and self._sort_reverse:
+            self._refresh_table()
+            try:
+                self.table.yview_moveto(0)
+            except Exception:
+                pass
 
         for qname, qcfg in completed_queues:
             self._on_queue_completed(qname, qcfg)
@@ -922,15 +934,22 @@ class PollyITDownloadManager(tk.Tk):
             return item.eta if item.eta is not None else 9e9
         if self._sort_key == "rate":
             return item.speed
-        if self._sort_key == "last_try":
-            return item.last_try
+        if self._sort_key in ("id", "last_try"):
+            return (float(item.created_at or 0.0), int(item.id or 0))
         if self._sort_key == "description":
             return (item.description or "").lower()
         if self._sort_key == "save_dir":
             return (item.save_dir or "").lower()
         if self._sort_key == "category":
             return (item.category or "").lower()
-        return item.id or 0
+        return (float(item.created_at or 0.0), int(item.id or 0))
+
+    def _update_sort_headings(self) -> None:
+        arrow = " ▼" if self._sort_reverse else " ▲"
+        self.table.heading("#0", text=f"File Name{arrow if self._sort_key == 'name' else ''}")
+        for key, label, _w, _a in ALL_COLUMNS:
+            suffix = arrow if self._sort_key == key else ""
+            self.table.heading(key, text=f"{label}{suffix}")
 
     def _row_tags(self, item: DownloadItem, row_idx: int) -> tuple[str, str]:
         stripe = "even" if row_idx % 2 == 0 else "odd"
@@ -938,6 +957,7 @@ class PollyITDownloadManager(tk.Tk):
         return (stripe, st_tag)
 
     def _refresh_table(self) -> None:
+        self._update_sort_headings()
         selected = set(self.table.selection())
         self.table.delete(*self.table.get_children())
         row_idx = 0
@@ -957,6 +977,11 @@ class PollyITDownloadManager(tk.Tk):
         for iid in selected:
             if self.table.exists(iid):
                 self.table.selection_add(iid)
+        if self._sort_key in ("id", "last_try") and self._sort_reverse and not selected:
+            try:
+                self.table.yview_moveto(0)
+            except Exception:
+                pass
         self._update_statusbar()
         self._update_toolbar_states()
 
@@ -1324,13 +1349,19 @@ class PollyITDownloadManager(tk.Tk):
 
     def action_resume(self) -> None:
         show_pw = bool(self.settings.get("show_progress_window", True))
+        resumed = False
         for item in self._selected_items():
             if item.status in ("Paused", "Queued", "Error"):
+                item.created_at = max(float(item.created_at or 0.0), time.time())
+                self.storage.update_download(item)
                 self.engine.start_download(item)
+                resumed = True
                 if show_pw:
                     self._open_progress_window(item)
             elif item.status == "Downloading" and show_pw:
                 self._open_progress_window(item)
+        if resumed and self._sort_key in ("id", "last_try") and self._sort_reverse:
+            self._refresh_table()
 
     def action_resume_all(self) -> None:
         show_pw = bool(self.settings.get("show_progress_window", True))
@@ -1594,6 +1625,7 @@ class PollyITDownloadManager(tk.Tk):
             item.segments = []
             item.status = "Queued"
             item.error_message = ""
+            item.created_at = max(float(item.created_at or 0.0), time.time())
             self.storage.update_download(item)
             if hasattr(self.engine, "restart_download"):
                 self.engine.restart_download(item)
@@ -1694,7 +1726,7 @@ class PollyITDownloadManager(tk.Tk):
             self._sort_reverse = not self._sort_reverse
         else:
             self._sort_key = key
-            self._sort_reverse = key in ("id", "size", "rate")
+            self._sort_reverse = key in ("id", "last_try", "size", "rate")
         self._refresh_table()
 
     # ------------------------------------------------------------------

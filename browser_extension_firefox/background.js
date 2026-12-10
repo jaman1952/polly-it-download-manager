@@ -284,6 +284,21 @@ try {
     { urls: ["https://*.googlevideo.com/videoplayback*"] }
   );
 
+function parseContentDisposition(cd) {
+  if (!cd) return "";
+  try {
+    const mStar = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^\s;"']+)/i.exec(cd);
+    if (mStar && mStar[1]) {
+      return decodeURIComponent(mStar[1].replace(/^["']|["']$/g, ""));
+    }
+    const mPlain = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(cd);
+    if (mPlain) {
+      return decodeURIComponent((mPlain[1] || mPlain[2] || "").replace(/^["']|["']$/g, ""));
+    }
+  } catch {}
+  return "";
+}
+
   // Universal media sniffer across all websites (MP4, WebM, MOV, HLS .m3u8, DASH .mpd, Audio CDN)
   if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
     chrome.webRequest.onHeadersReceived.addListener(
@@ -298,10 +313,12 @@ try {
           let ctype = "";
           let clen = 0;
           let crTotal = 0;
+          let cdFilename = "";
           for (const h of hdrs) {
             const n = (h.name || "").toLowerCase();
             if (n === "content-type") ctype = (h.value || "").split(";")[0].trim().toLowerCase();
             else if (n === "content-length") clen = Number(h.value || 0) || 0;
+            else if (n === "content-disposition") cdFilename = parseContentDisposition(h.value || "");
             else if (n === "content-range") {
               const m = /\/(\d+)/.exec(h.value || "");
               if (m && m[1]) crTotal = Number(m[1]) || 0;
@@ -327,11 +344,13 @@ try {
             mMap = new Map();
             mediaByTab.set(details.tabId, mMap);
           }
-          // Deduplicate by URL without query noise only if identical base URL without range/byte offsets; keep full signed URL
+          // Keep newest stream at tail so getSniffedStreamsObject reverse() surfaces latest episode first
+          if (mMap.has(details.url)) mMap.delete(details.url);
           mMap.set(details.url, {
             url: details.url,
             mime: ctype,
             clen: totalLen,
+            cd_filename: cdFilename,
             is_manifest: isManifest,
             ts: Date.now()
           });
@@ -412,6 +431,7 @@ function getSniffedStreamsObject(tabId) {
           url: v.url,
           mime: v.mime,
           clen: v.clen,
+          cd_filename: v.cd_filename || "",
           is_manifest: Boolean(v.is_manifest),
           is_media: true
         });
@@ -1353,8 +1373,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "POLLY_GET_FORMATS") {
+    const tabId = _sender?.tab?.id ?? -1;
+    const sniffed = getSniffedStreamsObject(tabId);
+    const latestSniffUrl = sniffed?._media?.[0]?.url || "";
     const hasPageFormats = Boolean(msg.pageData && Array.isArray(msg.pageData.formats) && msg.pageData.formats.length > 0);
-    const cacheKey = msg.blobMeta?.url || msg.mediaSrc || msg.url;
+    const cacheKey = `${msg.blobMeta?.url || msg.mediaSrc || msg.url}|${latestSniffUrl}|${msg.pageTitle || ""}`;
     const cached = bgFormatCache.get(cacheKey);
     if (!hasPageFormats && !msg.blobMeta?.ok && cached && Date.now() - cached.ts < 300000) {
       sendResponse({ ok: true, data: cached.data });
@@ -1362,11 +1385,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 20000);
-    const tabId = _sender?.tab?.id ?? -1;
     (async () => {
       try {
         const cookiesTxt = await exportNetscapeCookies([msg.url, msg.pageUrl || ""]);
-        const sniffed = getSniffedStreamsObject(tabId);
         const r = await fetch(`${BRIDGE_URL}/api/video_formats`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

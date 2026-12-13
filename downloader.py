@@ -2778,6 +2778,23 @@ class DownloadManagerEngine:
                 if self.on_queue_complete:
                     self.on_queue_complete(queue_name, qcfg)
 
+    def cleanup_part_files(self, item: DownloadItem) -> None:
+        if item.id is None:
+            return
+        temp_dir = get_temp_dir(self.get_settings())
+        for p in temp_dir.glob(f"dl_{item.id}_*"):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        if item.status != "Complete" and item.full_path:
+            for extra in (f"{item.full_path}.part", f"{item.full_path}.ytdl"):
+                try:
+                    if os.path.exists(extra):
+                        os.remove(extra)
+                except OSError:
+                    pass
+
 
 def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
     """Parse a semantic version string such as 'v2.1.2' into a comparable int tuple."""
@@ -2991,14 +3008,3 @@ def download_app_update_installer(
         except Exception:
             pass
         raise
-
-
-    def cleanup_part_files(self, item: DownloadItem) -> None:
-        if item.id is None:
-            return
-        temp_dir = get_temp_dir(self.get_settings())
-        for p in temp_dir.glob(f"dl_{item.id}_*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass

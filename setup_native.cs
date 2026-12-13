@@ -15,15 +15,15 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Polly IT Download Manager Setup")]
 [assembly: AssemblyProduct("Polly IT Download Manager")]
 [assembly: AssemblyCompany("Polly IT")]
-[assembly: AssemblyVersion("2.1.1.0")]
-[assembly: AssemblyFileVersion("2.1.1.0")]
+[assembly: AssemblyVersion("2.1.2.0")]
+[assembly: AssemblyFileVersion("2.1.2.0")]
 
 namespace PollyITSetup
 {
     static class Program
     {
         public const string APP_NAME = "Polly IT Download Manager";
-        public const string APP_VERSION = "2.1.1";
+        public const string APP_VERSION = "2.1.2";
         public const string EXE_NAME = "PollyITDownloadManager.exe";
         public const string FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm";
         public const string EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob";
@@ -45,12 +45,22 @@ namespace PollyITSetup
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool silentUninstall = false;
-            foreach (string a in args)
+            bool autoUpdate = false;
+            bool relaunch = false;
+            string targetInstallDir = "";
+            for (int i = 0; i < args.Length; i++)
             {
+                string a = args[i] ?? "";
                 if (string.Equals(a, "--uninstall", StringComparison.OrdinalIgnoreCase))
                     silentUninstall = true;
+                else if (string.Equals(a, "--auto-update", StringComparison.OrdinalIgnoreCase))
+                    autoUpdate = true;
+                else if (string.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase))
+                    relaunch = true;
+                else if (string.Equals(a, "--install-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    targetInstallDir = (args[++i] ?? "").Trim().Trim('"');
             }
-            Application.Run(new SetupWizardForm(silentUninstall));
+            Application.Run(new SetupWizardForm(silentUninstall, autoUpdate, relaunch, targetInstallDir));
         }
     }
 
@@ -97,13 +107,17 @@ namespace PollyITSetup
         private RadioButton rbUpgrade, rbFresh, rbUninstall;
         private CheckBox chkDesktop, chkStartMenu, chkStartup, chkLaunchNow, chkOpenExt;
 
+        private bool autoUpdate = false;
+        private bool relaunchAfterUpdate = false;
+        private bool autoUpdateStarted = false;
+
         private static readonly string DefaultProgramsDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs",
             Program.APP_NAME
         );
 
-        public SetupWizardForm(bool startUninstall)
+        public SetupWizardForm(bool startUninstall, bool autoUpdateMode = false, bool relaunch = false, string targetInstallDir = "")
         {
             Text = Program.APP_NAME + " Setup v" + Program.APP_VERSION;
             ClientSize = new Size(640, 460);
@@ -114,10 +128,21 @@ namespace PollyITSetup
             Font = new Font("Segoe UI", 9f);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
+            this.autoUpdate = autoUpdateMode && !startUninstall;
+            this.relaunchAfterUpdate = relaunch || this.autoUpdate;
+
             detectedBrowsers = DetectInstalledBrowsers();
             existingInstall = DetectExistingInstallation();
 
-            if (existingInstall != null)
+            if (!string.IsNullOrEmpty(targetInstallDir) && Directory.Exists(targetInstallDir))
+            {
+                installDir = targetInstallDir;
+                installMode = "upgrade";
+                createDesktop = File.Exists(GetDesktopShortcutPath());
+                createStartMenu = File.Exists(GetStartMenuShortcutPath());
+                launchOnStartup = IsStartupRegistered();
+            }
+            else if (existingInstall != null)
             {
                 installDir = existingInstall.PathDir;
                 installMode = startUninstall ? "uninstall" : "upgrade";
@@ -128,11 +153,22 @@ namespace PollyITSetup
             else
             {
                 installDir = DefaultProgramsDir;
-                installMode = "fresh";
+                installMode = this.autoUpdate ? "upgrade" : "fresh";
             }
 
             BuildShell();
-            ShowStep(0);
+            if (!this.autoUpdate)
+                ShowStep(0);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (autoUpdate && !autoUpdateStarted)
+            {
+                autoUpdateStarted = true;
+                ShowStep(2);
+            }
         }
 
         private void BuildShell()
@@ -735,7 +771,7 @@ namespace PollyITSetup
 
         private void SetProgress(int pct, string msg)
         {
-            if (IsDisposed) return;
+            if (IsDisposed || !IsHandleCreated) return;
             BeginInvoke((Action)(() =>
             {
                 if (progressBar != null && !progressBar.IsDisposed)
@@ -929,14 +965,40 @@ namespace PollyITSetup
                 long kb = GetDirectorySizeKb(installDir);
                 RegisterUninstaller(installDir, File.Exists(icoPath) ? icoPath : installedExePath, (int)Math.Max(1024, kb));
 
-                SetProgress(100, "Done!");
-                Thread.Sleep(250);
-                BeginInvoke((Action)(() => ShowStep(3)));
+                if (autoUpdate)
+                {
+                    SetProgress(100, "Update complete! Launching " + Program.APP_NAME + "...");
+                    Thread.Sleep(250);
+                    BeginInvoke((Action)(() =>
+                    {
+                        if (relaunchAfterUpdate && File.Exists(installedExePath))
+                        {
+                            try
+                            {
+                                Process.Start(new ProcessStartInfo
+                                {
+                                    FileName = installedExePath,
+                                    WorkingDirectory = Path.GetDirectoryName(installedExePath),
+                                    UseShellExecute = true
+                                });
+                            }
+                            catch { }
+                        }
+                        Close();
+                    }));
+                }
+                else
+                {
+                    SetProgress(100, "Done!");
+                    Thread.Sleep(250);
+                    BeginInvoke((Action)(() => ShowStep(3)));
+                }
             }
             catch (Exception ex)
             {
                 BeginInvoke((Action)(() =>
                 {
+                    autoUpdate = false;
                     MessageBox.Show(this, ex.Message, "Installation Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     cancelBtn.Enabled = true;
                     ShowStep(1);

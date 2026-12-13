@@ -63,7 +63,7 @@ def center_window(win: tk.Misc, parent: tk.Misc | None = None) -> None:
             pass
 
 
-def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False) -> None:
+def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False, keep_topmost: bool = False) -> None:
     """Force a popup dialog to appear on top of Chrome/other windows in the foreground."""
     import sys
 
@@ -90,7 +90,12 @@ def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False) -> None:
             fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
             if fg_tid and fg_tid != cur_tid:
                 user32.AttachThreadInput(fg_tid, cur_tid, True)
+            HWND_TOPMOST = -1
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
             user32.BringWindowToTop(hwnd)
             user32.SetForegroundWindow(hwnd)
             if fg_tid and fg_tid != cur_tid:
@@ -98,16 +103,17 @@ def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False) -> None:
         except Exception:
             pass
 
-    def _release_topmost() -> None:
-        if win.winfo_exists():
-            try:
-                win.attributes("-topmost", False)
-                win.lift()
-                win.focus_force()
-            except Exception:
-                pass
+    if not keep_topmost:
+        def _release_topmost() -> None:
+            if win.winfo_exists():
+                try:
+                    win.attributes("-topmost", False)
+                    win.lift()
+                    win.focus_force()
+                except Exception:
+                    pass
 
-    win.after(350, _release_topmost)
+        win.after(350, _release_topmost)
 
 
 class KeysDialog(tk.Toplevel):
@@ -364,6 +370,13 @@ class OptionsDialog(tk.Toplevel):
             gen,
             text="1st Priority Download Capture (intercept links before IDM / other downloaders)",
             variable=self.first_priority_var,
+        ).pack(anchor="w", pady=(0, 2))
+
+        self.auto_update_var = tk.BooleanVar(value=bool(self.settings.get("auto_check_updates", True)))
+        ttk.Checkbutton(
+            gen,
+            text="Automatically check for application updates once a day",
+            variable=self.auto_update_var,
         ).pack(anchor="w", pady=(0, 6))
 
         cap_box = ttk.LabelFrame(gen, text="Capture downloads from the following browsers:", padding=8)
@@ -845,6 +858,7 @@ class OptionsDialog(tk.Toplevel):
         self.settings["close_to_tray"] = bool(self.close_tray_var.get())
         self.settings["clipboard_monitor"] = bool(self.clip_var.get())
         self.settings["first_priority_capture"] = bool(self.first_priority_var.get())
+        self.settings["auto_check_updates"] = bool(self.auto_update_var.get())
         self.settings["intercept_all_downloads"] = bool(self.intercept_all_var.get())
         self.settings["captured_browsers"] = [b for b, v in self.browser_vars.items() if v.get()]
         self.settings["custom_browsers"] = self.custom_browsers

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -20,6 +23,7 @@ from app_config import (
     BRIDGE_PORT,
     EXTENSION_DIR,
     FIREFOX_EXTENSION_DIR,
+    GITHUB_RELEASES_WEB,
     categorize_filename,
     format_eta,
     format_size,
@@ -42,7 +46,13 @@ from dialogs_settings import (  # noqa: F401 - re-exported for convenience
     bring_to_front,
     center_window,
 )
-from downloader import _is_generic_media_stem, is_video_page_url, probe_url, resolve_site_auth
+from downloader import (
+    _is_generic_media_stem,
+    download_app_update_installer,
+    is_video_page_url,
+    probe_url,
+    resolve_site_auth,
+)
 from grabber import crawl_site_links, expand_batch_url
 from storage import DownloadItem, GrabberProject
 
@@ -958,8 +968,6 @@ class DownloadCompleteDialog(tk.Toplevel):
         self.title(f"Download complete - {item.filename}")
         self.resizable(False, False)
         parent_visible = bool(parent.winfo_ismapped() and parent.state() == "normal")
-        if parent_visible:
-            self.transient(parent)
 
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
@@ -991,8 +999,9 @@ class DownloadCompleteDialog(tk.Toplevel):
         ttk.Button(btns, text="Close", command=self._close).pack(side="left")
         if parent_visible:
             center_window(self, parent)
-        else:
-            bring_to_front(self, center_on_screen=True)
+        bring_to_front(self, center_on_screen=(not parent_visible), keep_topmost=True)
+        # Re-assert top position slightly after ProgressWindow auto-close (700ms)
+        self.after(850, lambda: self.winfo_exists() and bring_to_front(self, center_on_screen=False, keep_topmost=True))
 
     def _open_file(self) -> None:
         if os.path.exists(self.item.full_path):
@@ -1003,6 +1012,10 @@ class DownloadCompleteDialog(tk.Toplevel):
         self._close()
 
     def _open_with(self) -> None:
+        try:
+            self.attributes("-topmost", False)
+        except Exception:
+            pass
         if sys.platform == "win32" and os.path.exists(self.item.full_path):
             subprocess.Popen(["rundll32.exe", "shell32.dll,OpenAs_RunDLL", os.path.normpath(self.item.full_path)])
         self._close()
@@ -1020,8 +1033,101 @@ class DownloadCompleteDialog(tk.Toplevel):
         self.destroy()
 
 
+def _get_file_type_description(filename: str) -> str:
+    """Return a human-readable file type description (using Windows shell type name when available)."""
+    ext = Path(filename or "").suffix.strip()
+    if sys.platform == "win32" and ext:
+        try:
+            from ctypes import wintypes
+
+            class _SHFILEINFOW(ctypes.Structure):
+                _fields_ = [
+                    ("hIcon", ctypes.c_void_p),
+                    ("iIcon", ctypes.c_int),
+                    ("dwAttributes", wintypes.DWORD),
+                    ("szDisplayName", wintypes.WCHAR * 260),
+                    ("szTypeName", wintypes.WCHAR * 80),
+                ]
+
+            shfi = _SHFILEINFOW()
+            shell32 = ctypes.windll.shell32
+            shell32.SHGetFileInfoW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                ctypes.POINTER(_SHFILEINFOW),
+                ctypes.c_uint,
+                ctypes.c_uint,
+            ]
+            shell32.SHGetFileInfoW.restype = ctypes.c_void_p
+            # SHGFI_TYPENAME (0x0400) | SHGFI_USEFILEATTRIBUTES (0x0010), FILE_ATTRIBUTE_NORMAL (0x80)
+            res = shell32.SHGetFileInfoW(
+                os.path.basename(filename),
+                0x80,
+                ctypes.byref(shfi),
+                ctypes.sizeof(shfi),
+                0x0400 | 0x0010,
+            )
+            if res and shfi.szTypeName.strip():
+                return shfi.szTypeName.strip()
+        except Exception:
+            pass
+    ext_upper = ext.lstrip(".").upper()
+    return f"{ext_upper} File" if ext_upper else "File"
+
+
+def _build_file_properties_icon(filename: str):
+    """Render a crisp 32x32 document/media badge icon for the File Properties header."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont, ImageTk
+    except Exception:
+        return None
+
+    ext = Path(filename or "").suffix.lower().lstrip(".")
+    badge_text = (ext[:4] or "FILE").upper()
+    color_map = {
+        "pdf": ("#DC2626", "#991B1B"),
+        "zip": ("#D97706", "#92400E"),
+        "rar": ("#D97706", "#92400E"),
+        "7z": ("#D97706", "#92400E"),
+        "mp4": ("#7C3AED", "#5B21B6"),
+        "mkv": ("#7C3AED", "#5B21B6"),
+        "webm": ("#7C3AED", "#5B21B6"),
+        "avi": ("#7C3AED", "#5B21B6"),
+        "mov": ("#7C3AED", "#5B21B6"),
+        "mp3": ("#0891B2", "#155E75"),
+        "m4a": ("#0891B2", "#155E75"),
+        "wav": ("#0891B2", "#155E75"),
+        "flac": ("#0891B2", "#155E75"),
+        "exe": ("#059669", "#065F46"),
+        "msi": ("#059669", "#065F46"),
+        "doc": ("#2563EB", "#1E40AF"),
+        "docx": ("#2563EB", "#1E40AF"),
+        "xls": ("#16A34A", "#166534"),
+        "xlsx": ("#16A34A", "#166534"),
+    }
+    banner_fill, banner_edge = color_map.get(ext, ("#475569", "#334155"))
+
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([10, 4, 54, 60], radius=5, fill="#FFFFFF", outline="#94A3B8", width=2)
+    d.rectangle([10, 4, 54, 24], fill=banner_fill, outline=banner_edge, width=1)
+    d.line([(16, 34), (48, 34)], fill="#CBD5E1", width=3)
+    d.line([(16, 44), (46, 44)], fill="#CBD5E1", width=3)
+    d.line([(16, 52), (38, 52)], fill="#CBD5E1", width=3)
+    try:
+        font = ImageFont.truetype("segoeui.ttf", 13)
+    except Exception:
+        font = ImageFont.load_default()
+    bbox = d.textbbox((0, 0), badge_text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    d.text(((64 - tw) // 2, 13 - th // 2), badge_text, fill="#FFFFFF", font=font)
+
+    return ImageTk.PhotoImage(img.resize((32, 32), Image.Resampling.LANCZOS))
+
+
 class PropertiesDialog(tk.Toplevel):
-    """Editable IDM Download Properties dialog."""
+    """IDM-style File Properties dialog with file metadata, Move, Open, and editable fields."""
 
     def __init__(
         self,
@@ -1029,113 +1135,244 @@ class PropertiesDialog(tk.Toplevel):
         item: DownloadItem,
         settings: dict | None = None,
         on_save: Callable[[DownloadItem], None] | None = None,
+        on_move: Callable[[DownloadItem, str, str], bool] | None = None,
     ) -> None:
         super().__init__(parent)
         self.item = item
         self.settings = settings or {}
         self.on_save = on_save
-        self.title(f"Properties - {item.filename}")
+        self.on_move = on_move
+        self._header_icon_img = None
+
+        self.title("File Properties")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
 
-        frame = ttk.Frame(self, padding=14)
-        frame.pack(fill="both", expand=True)
+        outer = ttk.Frame(self, padding=(14, 12, 14, 12))
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(1, weight=1)
 
-        ttk.Label(frame, text="File Name:", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", pady=3)
-        self.name_var = tk.StringVar(value=item.filename)
-        ttk.Entry(frame, textvariable=self.name_var, width=54).grid(row=0, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=3)
+        # Header row: large file icon + filename
+        hdr = ttk.Frame(outer)
+        hdr.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self._header_icon_img = _build_file_properties_icon(item.filename)
+        if self._header_icon_img is not None:
+            ttk.Label(hdr, image=self._header_icon_img).pack(side="left", padx=(2, 12))
+        self.header_name_lbl = ttk.Label(
+            hdr,
+            text=item.filename,
+            font=("Segoe UI", 10),
+            wraplength=390,
+            justify="left",
+        )
+        self.header_name_lbl.pack(side="left", fill="x", expand=True)
 
-        ttk.Label(frame, text="URL / Address:", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Separator(outer, orient="horizontal").grid(
+            row=1, column=0, columnspan=3, sticky="ew", pady=(0, 8)
+        )
+
+        # Type / Status / Size
+        ttk.Label(outer, text="Type:").grid(row=2, column=0, sticky="w", pady=2)
+        self.type_var = tk.StringVar(value=_get_file_type_description(item.filename))
+        ttk.Label(outer, textvariable=self.type_var, wraplength=390).grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=2
+        )
+
+        ttk.Label(outer, text="Status:").grid(row=3, column=0, sticky="w", pady=2)
+        status_text = item.status
+        if item.status != "Complete" and item.total_size > 0:
+            status_text = f"{item.status} ({item.progress_pct:.1f}%)"
+        if item.status == "Error" and item.error_message:
+            status_text = f"Error - {item.error_message[:70]}"
+        ttk.Label(outer, text=status_text, wraplength=390).grid(
+            row=3, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=2
+        )
+
+        ttk.Label(outer, text="Size:").grid(row=4, column=0, sticky="w", pady=2)
+        size_bytes = item.total_size
+        if size_bytes <= 0 and os.path.exists(item.full_path):
+            try:
+                size_bytes = os.path.getsize(item.full_path)
+            except OSError:
+                size_bytes = item.downloaded_size
+        if size_bytes <= 0:
+            size_bytes = item.downloaded_size
+        size_text = (
+            f"{format_size(size_bytes)} ({size_bytes} Bytes)" if size_bytes > 0 else "Unknown"
+        )
+        ttk.Label(outer, text=size_text).grid(
+            row=4, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=2
+        )
+
+        # Save To + Move button
+        ttk.Label(outer, text="Save To:").grid(row=5, column=0, sticky="w", pady=(6, 4))
+        self.save_to_var = tk.StringVar()
+        self.save_entry = ttk.Entry(
+            outer, textvariable=self.save_to_var, state="readonly", width=44
+        )
+        self.save_entry.grid(row=5, column=1, sticky="ew", padx=(10, 6), pady=(6, 4))
+        self.move_btn = ttk.Button(outer, text="Move", width=9, command=self._move_file)
+        self.move_btn.grid(row=5, column=2, pady=(6, 4))
+        self._refresh_save_to()
+
+        # Address
+        ttk.Label(outer, text="Address:").grid(row=6, column=0, sticky="w", pady=4)
         self.url_var = tk.StringVar(value=item.url)
-        ttk.Entry(frame, textvariable=self.url_var, width=54).grid(row=1, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=3)
-
-        ttk.Label(frame, text="Referer:", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", pady=3)
-        self.ref_var = tk.StringVar(value=item.referer)
-        ttk.Entry(frame, textvariable=self.ref_var, width=54).grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=3)
-
-        ttk.Label(frame, text="Save Folder:", font=("Segoe UI", 9, "bold")).grid(row=3, column=0, sticky="w", pady=3)
-        self.dir_var = tk.StringVar(value=item.save_dir)
-        ttk.Entry(frame, textvariable=self.dir_var, width=44).grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=3)
-        ttk.Button(frame, text="Browse...", command=self._browse).grid(row=3, column=2, padx=(6, 0), pady=3)
-
-        ttk.Label(frame, text="Category:", font=("Segoe UI", 9, "bold")).grid(row=4, column=0, sticky="w", pady=3)
-        self.cat_var = tk.StringVar(value=item.category)
-        ttk.Combobox(frame, textvariable=self.cat_var, values=get_category_names(self.settings), state="readonly", width=24).grid(
-            row=4, column=1, sticky="w", padx=(10, 0), pady=3
+        addr_state = "readonly" if item.status == "Complete" else "normal"
+        ttk.Entry(outer, textvariable=self.url_var, state=addr_state, width=54).grid(
+            row=6, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=4
         )
 
-        ttk.Label(frame, text="Queue:", font=("Segoe UI", 9, "bold")).grid(row=5, column=0, sticky="w", pady=3)
-        q_names = [q["name"] for q in (self.settings.get("queues") or [])] or ["Main download queue"]
-        self.q_var = tk.StringVar(value=item.queue_name or q_names[0])
-        ttk.Combobox(frame, textvariable=self.q_var, values=q_names, state="readonly", width=24).grid(
-            row=5, column=1, sticky="w", padx=(10, 0), pady=3
-        )
-
-        ttk.Label(frame, text="Description:", font=("Segoe UI", 9, "bold")).grid(row=6, column=0, sticky="w", pady=3)
+        # Description
+        ttk.Label(outer, text="Description:").grid(row=7, column=0, sticky="w", pady=4)
         self.desc_var = tk.StringVar(value=item.description)
-        ttk.Entry(frame, textvariable=self.desc_var, width=54).grid(row=6, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=3)
+        ttk.Entry(outer, textvariable=self.desc_var, width=54).grid(
+            row=7, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=4
+        )
 
-        ttk.Label(frame, text="Authorization:", font=("Segoe UI", 9, "bold")).grid(row=7, column=0, sticky="w", pady=3)
-        af = ttk.Frame(frame)
-        af.grid(row=7, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=3)
-        ttk.Label(af, text="Login:").pack(side="left")
+        ttk.Separator(outer, orient="horizontal").grid(
+            row=8, column=0, columnspan=3, sticky="ew", pady=(8, 6)
+        )
+
+        # Web page link section
+        ttk.Label(
+            outer,
+            text="The web page from which this file was obtained:",
+        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(0, 2))
+
+        self.page_link_lbl = tk.Label(
+            outer,
+            text="",
+            justify="left",
+            wraplength=460,
+            anchor="w",
+        )
+        self.page_link_lbl.grid(row=10, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        self._update_source_link(item.referer)
+
+        # Referer
+        ttk.Label(outer, text="Referer:").grid(row=11, column=0, sticky="w", pady=4)
+        self.ref_var = tk.StringVar(value=item.referer)
+        ttk.Entry(outer, textvariable=self.ref_var, width=54).grid(
+            row=11, column=1, columnspan=2, sticky="ew", padx=(10, 0), pady=4
+        )
+
+        # Login / Password
+        ttk.Label(outer, text="Login").grid(row=12, column=0, sticky="e", padx=(0, 4), pady=3)
         self.user_var = tk.StringVar(value=item.auth_user)
-        ttk.Entry(af, textvariable=self.user_var, width=16).pack(side="left", padx=(4, 10))
-        ttk.Label(af, text="Pass:").pack(side="left")
+        ttk.Entry(outer, textvariable=self.user_var, width=28).grid(
+            row=12, column=1, sticky="w", padx=(10, 0), pady=3
+        )
+
+        ttk.Label(outer, text="Password").grid(row=13, column=0, sticky="e", padx=(0, 4), pady=3)
         self.pass_var = tk.StringVar(value=item.auth_pass)
-        ttk.Entry(af, textvariable=self.pass_var, show="*", width=16).pack(side="left", padx=(4, 0))
+        ttk.Entry(outer, textvariable=self.pass_var, show="*", width=28).grid(
+            row=13, column=1, sticky="w", padx=(10, 0), pady=3
+        )
 
-        ttk.Label(frame, text="Connections / Limit:", font=("Segoe UI", 9, "bold")).grid(row=8, column=0, sticky="w", pady=3)
-        cf = ttk.Frame(frame)
-        cf.grid(row=8, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=3)
-        self.conn_var = tk.IntVar(value=item.connections)
-        ttk.Spinbox(cf, from_=1, to=32, textvariable=self.conn_var, width=6).pack(side="left")
-        ttk.Label(cf, text="Speed limit (KB/s, 0=unlimited):").pack(side="left", padx=(12, 4))
-        self.sl_var = tk.IntVar(value=item.speed_limit_kbps)
-        ttk.Spinbox(cf, from_=0, to=1000000, increment=64, textvariable=self.sl_var, width=8).pack(side="left")
+        ttk.Separator(outer, orient="horizontal").grid(
+            row=14, column=0, columnspan=3, sticky="ew", pady=(10, 8)
+        )
 
-        info_rows = [
-            ("Size:", format_size(item.total_size)),
-            ("Downloaded:", f"{format_size(item.downloaded_size)} ({item.progress_pct:.1f}%)"),
-            ("Status:", item.status),
-            ("Resume capability:", "Yes" if item.supports_range else "No"),
-            ("Last Try:", item.last_try),
-        ]
-        if item.error_message:
-            info_rows.append(("Error:", item.error_message))
+        # Bottom Open / OK buttons
+        btns = ttk.Frame(outer)
+        btns.grid(row=15, column=0, columnspan=3, sticky="e")
+        self.open_btn = ttk.Button(btns, text="Open", width=11, command=self._open_file)
+        self.open_btn.pack(side="left", padx=(0, 8))
+        ttk.Button(btns, text="OK", width=11, command=self._save).pack(side="left")
 
-        r_idx = 9
-        for k, v in info_rows:
-            ttk.Label(frame, text=k, font=("Segoe UI", 9, "bold")).grid(row=r_idx, column=0, sticky="nw", pady=2)
-            ttk.Label(frame, text=v, wraplength=400).grid(row=r_idx, column=1, columnspan=2, sticky="w", padx=(10, 0), pady=2)
-            r_idx += 1
-
-        btns = ttk.Frame(frame)
-        btns.grid(row=r_idx, column=0, columnspan=3, sticky="e", pady=(12, 0))
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="OK", command=self._save).pack(side="right")
+        self.bind("<Return>", lambda _e: self._save())
+        self.bind("<Escape>", lambda _e: self.destroy())
         center_window(self, parent)
 
-    def _browse(self) -> None:
-        chosen = filedialog.askdirectory(initialdir=self.dir_var.get())
-        if chosen:
-            self.dir_var.set(chosen)
+    def _refresh_save_to(self) -> None:
+        if self.item.status == "Complete" and not os.path.exists(self.item.full_path):
+            self.save_to_var.set("The file has been moved.")
+        else:
+            self.save_to_var.set(self.item.full_path)
+
+    def _update_source_link(self, url: str) -> None:
+        clean = str(url or "").strip()
+        if clean.startswith(("http://", "https://")):
+            self.page_link_lbl.configure(
+                text=clean,
+                fg="#0066CC",
+                cursor="hand2",
+                font=("Segoe UI", 9, "underline"),
+            )
+            self.page_link_lbl.bind("<Button-1>", lambda _e, u=clean: webbrowser.open(u))
+        else:
+            self.page_link_lbl.configure(
+                text="(Not available)",
+                fg="#64748B",
+                cursor="",
+                font=("Segoe UI", 9),
+            )
+            self.page_link_lbl.unbind("<Button-1>")
+
+    def _move_file(self) -> None:
+        if self.item.status == "Downloading":
+            messagebox.showinfo(
+                "Active Download",
+                "Pause the download before moving or renaming.",
+                parent=self,
+            )
+            return
+
+        def _apply_move(new_name: str, new_dir: str) -> None:
+            if self.on_move:
+                ok = self.on_move(self.item, new_name, new_dir)
+                if ok is False:
+                    return
+            else:
+                old_path = self.item.full_path
+                os.makedirs(new_dir, exist_ok=True)
+                new_path = os.path.join(new_dir, new_name)
+                if (
+                    self.item.status == "Complete"
+                    and os.path.exists(old_path)
+                    and os.path.normpath(old_path) != os.path.normpath(new_path)
+                ):
+                    try:
+                        shutil.move(old_path, new_path)
+                    except OSError as exc:
+                        messagebox.showerror("Move Failed", str(exc), parent=self)
+                        return
+                self.item.filename = new_name
+                self.item.save_dir = new_dir
+                self.item.category = categorize_filename(new_name, self.settings)
+                if self.on_save:
+                    self.on_save(self.item)
+
+            self.header_name_lbl.configure(text=self.item.filename)
+            self.type_var.set(_get_file_type_description(self.item.filename))
+            self._refresh_save_to()
+
+        MoveRenameDialog(self, self.item, _apply_move)
+
+    def _open_file(self) -> None:
+        path = self.item.full_path
+        if not os.path.exists(path):
+            messagebox.showwarning(
+                "File Not Found",
+                f"The file has been moved or deleted:\n{path}",
+                parent=self,
+            )
+            return
+        if sys.platform == "win32":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path])
 
     def _save(self) -> None:
-        self.item.filename = self.name_var.get().strip() or self.item.filename
         new_url = self.url_var.get().strip()
-        if new_url.startswith(("http://", "https://")):
+        if self.item.status != "Complete" and new_url.startswith(("http://", "https://")):
             self.item.url = new_url
         self.item.referer = self.ref_var.get().strip()
-        self.item.save_dir = self.dir_var.get().strip() or self.item.save_dir
-        self.item.category = self.cat_var.get() or self.item.category
-        self.item.queue_name = self.q_var.get() or self.item.queue_name
         self.item.description = self.desc_var.get().strip()
         self.item.auth_user = self.user_var.get().strip()
         self.item.auth_pass = self.pass_var.get()
-        self.item.connections = max(1, min(32, int(self.conn_var.get() or 8)))
-        self.item.speed_limit_kbps = max(0, int(self.sl_var.get() or 0))
         if self.on_save:
             self.on_save(self.item)
         self.destroy()
@@ -1680,3 +1917,245 @@ class ShutdownCountdownDialog(tk.Toplevel):
         self._cancelled = True
         self.destroy()
         self.on_confirm()
+
+
+def _build_updater_command(installer_path: str) -> list[str]:
+    """Build command arguments to run the downloaded setup in automatic upgrade mode."""
+    cmd = [installer_path, "--auto-update", "--relaunch"]
+    if getattr(sys, "frozen", False):
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if os.path.isdir(os.path.join(app_dir, "_internal")):
+            cmd.extend(["--install-dir", app_dir])
+    return cmd
+
+
+class UpdateAvailableDialog(tk.Toplevel):
+    """IDM-style automatic update notification and one-click updater dialog."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        update_info: dict,
+        settings: dict | None = None,
+        on_skip_version: Callable[[str], None] | None = None,
+        on_install_started: Callable[[], None] | None = None,
+        allow_skip: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self.update_info = dict(update_info or {})
+        self.settings = settings
+        self.on_skip_version = on_skip_version
+        self.on_install_started = on_install_started
+        self.allow_skip = allow_skip
+        self._downloading = False
+        self._cancel_requested = False
+
+        latest_ver = str(self.update_info.get("latest_version") or "").strip()
+        current_ver = str(self.update_info.get("current_version") or APP_VERSION).strip()
+        installer_size = int(self.update_info.get("installer_size") or 0)
+
+        self.title(f"{APP_NAME} Update")
+        self.resizable(False, False)
+
+        wrap = ttk.Frame(self, padding=14)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(
+            wrap,
+            text=f"A new version of {APP_NAME} is available!",
+            font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w")
+
+        size_note = f" ({format_size(installer_size)})" if installer_size > 0 else ""
+        ver_line = f"Installed: v{current_ver}    |    Latest: v{latest_ver}{size_note}"
+        ttk.Label(wrap, text=ver_line, foreground="#1e5a96").pack(anchor="w", pady=(4, 10))
+
+        ttk.Label(wrap, text="What's new in this update:").pack(anchor="w")
+        notes_frame = ttk.Frame(wrap)
+        notes_frame.pack(fill="both", expand=True, pady=(3, 10))
+
+        notes_text = tk.Text(
+            notes_frame,
+            width=60,
+            height=9,
+            wrap="word",
+            font=("Segoe UI", 9),
+            relief="solid",
+            borderwidth=1,
+            padx=6,
+            pady=6,
+        )
+        notes_scroll = ttk.Scrollbar(notes_frame, orient="vertical", command=notes_text.yview)
+        notes_text.configure(yscrollcommand=notes_scroll.set)
+        notes_scroll.pack(side="right", fill="y")
+        notes_text.pack(side="left", fill="both", expand=True)
+
+        raw_notes = str(self.update_info.get("notes") or "").strip()
+        if not raw_notes:
+            raw_notes = "Performance improvements, browser integration enhancements, and bug fixes."
+        notes_text.insert("1.0", raw_notes)
+        notes_text.configure(state="disabled")
+
+        self.status_var = tk.StringVar(
+            value="Click 'Update Now' to download and install the update automatically."
+        )
+        ttk.Label(wrap, textvariable=self.status_var).pack(anchor="w", pady=(0, 4))
+
+        self.progress = ttk.Progressbar(wrap, mode="determinate", maximum=100, length=460)
+        self.progress.pack(fill="x", pady=(0, 12))
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill="x")
+
+        self.update_btn = ttk.Button(
+            btns, text="Update Now", command=self._start_update
+        )
+        self.update_btn.pack(side="left")
+
+        self.github_btn = ttk.Button(
+            btns, text="View on GitHub", command=self._open_github
+        )
+        self.github_btn.pack(side="left", padx=(6, 0))
+
+        self.later_btn = ttk.Button(
+            btns, text="Remind Me Later", command=self._on_later_or_cancel
+        )
+        self.later_btn.pack(side="right")
+
+        if self.allow_skip and latest_ver:
+            self.skip_btn = ttk.Button(
+                btns, text="Skip This Version", command=self._skip_version
+            )
+            self.skip_btn.pack(side="right", padx=(0, 6))
+        else:
+            self.skip_btn = None
+
+        self.protocol("WM_DELETE_WINDOW", self._on_later_or_cancel)
+        self.update_idletasks()
+        center_window(self, parent)
+        bring_to_front(self, center_on_screen=True, keep_topmost=True)
+
+    def _open_github(self) -> None:
+        url = str(self.update_info.get("html_url") or GITHUB_RELEASES_WEB)
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    def _skip_version(self) -> None:
+        latest_ver = str(self.update_info.get("latest_version") or "").strip()
+        if self.on_skip_version and latest_ver:
+            self.on_skip_version(latest_ver)
+        self.destroy()
+
+    def _on_later_or_cancel(self) -> None:
+        if self._downloading:
+            self._cancel_requested = True
+            self.status_var.set("Cancelling update download...")
+            if self.later_btn.winfo_exists():
+                self.later_btn.configure(state="disabled")
+            return
+        self.destroy()
+
+    def _start_update(self) -> None:
+        if self._downloading:
+            return
+        installer_url = str(self.update_info.get("installer_url") or "").strip()
+        if not installer_url:
+            self._open_github()
+            return
+
+        self._downloading = True
+        self._cancel_requested = False
+        self.update_btn.configure(state="disabled")
+        if self.skip_btn is not None:
+            self.skip_btn.configure(state="disabled")
+        self.later_btn.configure(text="Cancel")
+        self.progress["value"] = 0
+        self.status_var.set("Connecting to GitHub...")
+
+        def _worker() -> None:
+            try:
+                def _on_prog(downloaded: int, total: int) -> None:
+                    def _ui() -> None:
+                        if not self.winfo_exists():
+                            return
+                        if total > 0:
+                            pct = min(100.0, (downloaded / total) * 100.0)
+                            self.progress["value"] = pct
+                            self.status_var.set(
+                                f"Downloading update... {format_size(downloaded)} / {format_size(total)} ({pct:.0f}%)"
+                            )
+                        else:
+                            self.status_var.set(f"Downloading update... {format_size(downloaded)}")
+
+                    try:
+                        self.after(0, _ui)
+                    except tk.TclError:
+                        pass
+
+                path = download_app_update_installer(
+                    installer_url,
+                    settings=self.settings,
+                    progress_cb=_on_prog,
+                    cancel_check=lambda: self._cancel_requested,
+                )
+
+                def _launch() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self._downloading = False
+                    self.progress["value"] = 100
+                    self.status_var.set("Installing update automatically...")
+                    try:
+                        subprocess.Popen(_build_updater_command(path))
+                    except Exception as exc:
+                        messagebox.showerror(
+                            "Update Error",
+                            f"Could not start the installer:\n{exc}",
+                            parent=self,
+                        )
+                        self.destroy()
+                        return
+                    self.destroy()
+                    if self.on_install_started:
+                        self.on_install_started()
+
+                self.after(0, _launch)
+            except InterruptedError:
+                def _cancelled() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self._downloading = False
+                    self.destroy()
+
+                try:
+                    self.after(0, _cancelled)
+                except tk.TclError:
+                    pass
+            except Exception as exc:
+                msg = str(exc)
+
+                def _err() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self._downloading = False
+                    self.progress["value"] = 0
+                    self.status_var.set("Update download failed.")
+                    self.update_btn.configure(state="normal")
+                    if self.skip_btn is not None:
+                        self.skip_btn.configure(state="normal")
+                    self.later_btn.configure(text="Remind Me Later", state="normal")
+                    messagebox.showerror(
+                        "Update Failed",
+                        f"Failed to download update:\n{msg}\n\nYou can also download it manually via 'View on GitHub'.",
+                        parent=self,
+                    )
+
+                try:
+                    self.after(0, _err)
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True, name="app-update-dl").start()
+

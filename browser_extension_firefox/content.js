@@ -200,18 +200,27 @@
 
     if (window.location.hostname.includes("youtube.com")) {
       const card = mediaEl.closest(
-        "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-reel-video-renderer, #inline-preview-player"
+        "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-reel-video-renderer, #inline-preview-player, #video-preview-container, ytd-video-preview"
       );
       if (card) {
         const link = card.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
         if (link && link.href) {
           return { targetUrl: link.href, mediaSrc: rawSrc, blobUrl: "" };
         }
+        // YouTube Home inline preview may render outside the underlying card DOM; inspect element under video center
+        const vr = mediaEl.getBoundingClientRect();
+        if (vr.width > 20 && vr.height > 20 && document.elementsFromPoint) {
+          const stack = document.elementsFromPoint(vr.left + vr.width / 2, vr.top + vr.height / 2);
+          for (const node of stack) {
+            const underCard = node.closest && node.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer");
+            const underLink = underCard && underCard.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
+            if (underLink && underLink.href) {
+              return { targetUrl: underLink.href, mediaSrc: rawSrc, blobUrl: "" };
+            }
+          }
+        }
       }
-      const previewLink = document.querySelector('#video-preview-container a[href*="/watch?v="], ytd-video-preview a[href*="/watch?v="]');
-      if (previewLink && previewLink.href) {
-        return { targetUrl: previewLink.href, mediaSrc: rawSrc, blobUrl: "" };
-      }
+      return { targetUrl: window.location.href, mediaSrc: rawSrc, blobUrl: "" };
     }
 
     if (rawSrc.startsWith("http") && !rawSrc.startsWith("blob:")) {
@@ -321,13 +330,185 @@
     return rawDoc;
   }
 
+  function getYouTubeVideoId(urlStr) {
+    try {
+      const u = new URL(urlStr || window.location.href);
+      if (/youtube\.com|youtu\.be/i.test(u.hostname || "")) {
+        if (u.searchParams.get("v")) return u.searchParams.get("v");
+        const m = u.pathname.match(/\/shorts\/([A-Za-z0-9_-]{6,})/);
+        if (m && m[1]) return m[1];
+        if (u.hostname === "youtu.be") {
+          const p = u.pathname.replace(/^\/+/, "").split("/")[0];
+          if (p) return p;
+        }
+      }
+    } catch {}
+    return "";
+  }
+
+  function getCanonicalCacheKey(info, richTitle) {
+    const targetUrl = info.targetUrl || window.location.href;
+    const ytId = getYouTubeVideoId(targetUrl);
+    if (ytId) return `yt:${ytId}`;
+    return `${info.blobUrl || targetUrl}|${info.mediaSrc || ""}|${richTitle}`;
+  }
+
+  function getYouTubeDomTitle(mediaEl, targetUrl) {
+    const targetId = getYouTubeVideoId(targetUrl);
+    try {
+      if (mediaEl) {
+        const card = mediaEl.closest(
+          "ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, ytd-reel-video-renderer"
+        );
+        if (card) {
+          const tEl = card.querySelector("#video-title, #video-title-link, h3 a, span#video-title");
+          const txt = (tEl?.textContent || tEl?.getAttribute?.("title") || tEl?.getAttribute?.("aria-label") || "").trim();
+          if (txt) return txt;
+        }
+      }
+      if (targetId) {
+        const matchingLinks = document.querySelectorAll(`a[href*="${targetId}"]`);
+        for (const a of matchingLinks) {
+          const card = a.closest && a.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer");
+          if (card) {
+            const tEl = card.querySelector("#video-title, #video-title-link, h3 a, span#video-title");
+            const txt = (tEl?.textContent || tEl?.getAttribute?.("title") || "").trim();
+            if (txt) return txt;
+          }
+          const tAttr = (a.getAttribute("title") || "").trim();
+          if (tAttr && tAttr.length > 3) return tAttr;
+        }
+      }
+      const watchId = getYouTubeVideoId(window.location.href);
+      if (!targetId || targetId === watchId) {
+        const h1Txt = document.querySelector("h1.ytd-watch-metadata yt-formatted-string, h1.title yt-formatted-string")?.textContent?.trim();
+        if (h1Txt) return h1Txt;
+      }
+    } catch {}
+    const docClean = (document.title || "").replace(/\s*-\s*YouTube\s*$/i, "").trim();
+    return (docClean && docClean.toLowerCase() !== "youtube") ? docClean : "YouTube Video";
+  }
+
+  function fmtSizeMb(bytes) {
+    const b = Number(bytes || 0);
+    if (!b || b <= 0) return "";
+    const mb = b / (1024 * 1024);
+    return mb >= 1024 ? `~${(mb / 1024).toFixed(2)} GB` : `~${mb.toFixed(1)} MB`;
+  }
+
+  function buildInstantMenuFromPageData(pageData) {
+    if (!pageData || !Array.isArray(pageData.formats) || pageData.formats.length === 0) return null;
+    const dur = Number(pageData.duration || 0) || 0;
+    let bestAudBytes = 0;
+    let bestAudKbps = 0;
+    let bestAudUrl = "";
+    for (const f of pageData.formats) {
+      const mime = String(f.mimeType || "").toLowerCase();
+      if (!mime.startsWith("audio/")) continue;
+      let sz = Number(f.contentLength || 0) || 0;
+      const abr = Number(f.bitrate || 0) / 1000.0;
+      if (!sz && dur > 0 && abr > 0) sz = Math.floor((abr * 1000 / 8) * dur);
+      if (sz >= bestAudBytes) {
+        bestAudBytes = sz;
+        bestAudKbps = Math.max(bestAudKbps, Math.round(abr));
+        if (f.url && (!bestAudUrl || mime.includes("audio/mp4"))) bestAudUrl = f.url;
+      }
+    }
+    const heights = new Map();
+    for (const f of pageData.formats) {
+      const h = Number(f.height || 0);
+      const mime = String(f.mimeType || "").toLowerCase();
+      if (!h || h < 144 || mime.startsWith("audio/")) continue;
+      const isProg = mime.includes("mp4a") && mime.startsWith("video/");
+      let sz = Number(f.contentLength || 0) || 0;
+      const tbr = Number(f.bitrate || 0) / 1000.0;
+      if (!sz && dur > 0 && tbr > 0) sz = Math.floor((tbr * 1000 / 8) * dur);
+      const totalEst = sz + (isProg ? 0 : bestAudBytes);
+      const kbps = tbr > 0 ? Math.round(tbr) : 0;
+      const preferMp4 = mime.includes("mp4");
+      const prev = heights.get(h);
+      if (!prev || totalEst > prev.size || (f.url && !prev.videoUrl) || (preferMp4 && !prev.preferMp4 && totalEst >= prev.size * 0.85)) {
+        heights.set(h, {
+          size: totalEst,
+          kbps: Math.max(kbps, prev ? prev.kbps : 0),
+          videoUrl: f.url || (prev ? prev.videoUrl : ""),
+          audioUrl: (isProg ? "" : bestAudUrl) || (prev ? prev.audioUrl : ""),
+          preferMp4
+        });
+      }
+    }
+    if (heights.size === 0) return null;
+    const options = [];
+    Array.from(heights.keys()).sort((a, b) => b - a).forEach((h) => {
+      const m = heights.get(h);
+      const badge = h >= 2160 ? "4K" : (h >= 1440 ? "2K" : (h >= 720 ? "HD" : "SD"));
+      const tag = h >= 2160 ? " 4K UHD" : (h >= 1440 ? " 2K QHD" : (h >= 720 ? " HD" : ""));
+      const szStr = fmtSizeMb(m.size);
+      const kbpsStr = m.kbps > 0 ? `, ${m.kbps} kbps` : "";
+      let spec = `bestvideo[height<=${h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/bestvideo+bestaudio/best`;
+      if (m.videoUrl) {
+        spec = "__DIRECT__" + JSON.stringify({ spec, video_url: m.videoUrl, audio_url: m.audioUrl || "", ext: "mp4" });
+      }
+      options.push({
+        label: `MP4 • ${h}p${tag}${kbpsStr}${szStr ? ` (${szStr})` : ""}`,
+        height: h,
+        ext: "mp4",
+        badge,
+        size_str: szStr,
+        format_spec: spec
+      });
+    });
+    const aSz = fmtSizeMb(bestAudBytes);
+    const aKbps = bestAudKbps > 0 ? `, ${bestAudKbps} kbps` : "";
+    let m4aSpec = "bestaudio[ext=m4a]/bestaudio/best";
+    let mp3Spec = "__MP3__bestaudio/best";
+    if (bestAudUrl) {
+      m4aSpec = "__DIRECT__" + JSON.stringify({ spec: m4aSpec, video_url: bestAudUrl, audio_url: "", ext: "m4a" });
+      mp3Spec = "__DIRECT__" + JSON.stringify({ spec: mp3Spec, video_url: bestAudUrl, audio_url: "", ext: "mp3" });
+    }
+    options.push({ label: `M4A • Audio Only${aKbps}${aSz ? ` (${aSz})` : ""}`, height: -1, ext: "m4a", badge: "AUDIO", size_str: aSz, format_spec: m4aSpec });
+    options.push({ label: `MP3 • Audio (High Quality)${aSz ? ` (${aSz})` : ""}`, height: -2, ext: "mp3", badge: "MP3", size_str: aSz, format_spec: mp3Spec });
+    if (Array.isArray(pageData.subtitles)) {
+      pageData.subtitles.slice(0, 2).forEach((s) => {
+        if (s && s.url) {
+          options.push({ label: `${(s.ext || "vtt").toUpperCase()} • ${s.label || "Subtitles"}`, height: -3, ext: s.ext || "vtt", badge: "SUB", direct_http_url: s.url, format_spec: "" });
+        }
+      });
+    }
+    return { title: pageData.title || "video", options };
+  }
+
+  function buildInstantYouTubeMenuData(targetUrl, mediaEl) {
+    const title = getYouTubeDomTitle(mediaEl, targetUrl);
+    const presets = [
+      { h: 2160, badge: "4K", tag: " 4K UHD" },
+      { h: 1440, badge: "2K", tag: " 2K QHD" },
+      { h: 1080, badge: "HD", tag: " HD" },
+      { h: 720, badge: "HD", tag: " HD" },
+      { h: 480, badge: "SD", tag: "" },
+      { h: 360, badge: "SD", tag: "" }
+    ];
+    const options = presets.map((p) => ({
+      label: `MP4 • ${p.h}p${p.tag}`,
+      height: p.h,
+      ext: "mp4",
+      badge: p.badge,
+      format_spec: `bestvideo[height<=${p.h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${p.h}]+bestaudio/best[height<=${p.h}]/bestvideo+bestaudio/best`
+    }));
+    options.push(
+      { label: "M4A • Audio Only", height: -1, ext: "m4a", badge: "AUDIO", format_spec: "bestaudio[ext=m4a]/bestaudio/best" },
+      { label: "MP3 • Audio (High Quality)", height: -2, ext: "mp3", badge: "MP3", format_spec: "__MP3__bestaudio/best" }
+    );
+    return { title, options, isInstantPlaceholder: true };
+  }
+
   function fetchFormatsCached(mediaInfo, callback, mediaEl = null) {
     const info = typeof mediaInfo === "string"
       ? { targetUrl: mediaInfo, mediaSrc: "", blobUrl: "" }
       : (mediaInfo || { targetUrl: window.location.href, mediaSrc: "", blobUrl: "" });
     const targetUrl = info.targetUrl || window.location.href;
     const richTitle = detectRichPageTitle(mediaEl);
-    const cacheKey = `${info.blobUrl || targetUrl}|${info.mediaSrc || ""}|${richTitle}`;
+    const cacheKey = getCanonicalCacheKey(info, richTitle);
     const isDynamicStreamPage = Boolean(info.blobUrl) || (
       targetUrl === window.location.href && !/youtube\.com|youtu\.be/i.test(window.location.hostname || "")
     );
@@ -661,11 +842,29 @@
 
     wrap.appendChild(mainBtn);
     wrap.appendChild(closeBtn);
+    ["mousedown", "pointerdown", "mouseup"].forEach((evName) => {
+      wrap.addEventListener(evName, (ev) => {
+        ev.stopPropagation();
+      });
+    });
+    // Always mount in document.body so CSS transform/overflow on YouTube preview containers never clips position:fixed
     document.body.appendChild(wrap);
 
     let dismissed = false;
     let hideTimer = null;
+    let wrapHovered = false;
+    let lastValidInfo = null;
     const isAudioOnly = mediaEl.tagName === "AUDIO";
+
+    function resolveStableInfo() {
+      const fresh = getMediaInfo(mediaEl);
+      const isYtHome = /youtube\.com/i.test(window.location.hostname || "") && (window.location.pathname === "/" || window.location.pathname === "");
+      if (fresh && fresh.targetUrl && (!isYtHome || fresh.targetUrl !== window.location.href)) {
+        lastValidInfo = fresh;
+        return fresh;
+      }
+      return lastValidInfo || fresh;
+    }
 
     function isMediaVisibleEnough(rect) {
       if (isAudioOnly) {
@@ -676,18 +875,25 @@
 
     function warmup() {
       const rect = mediaEl.getBoundingClientRect();
-      if (isMediaVisibleEnough(rect)) {
-        fetchFormatsCached(getMediaInfo(mediaEl), null, mediaEl);
+      if (isMediaVisibleEnough(rect) || wrapHovered) {
+        fetchFormatsCached(resolveStableInfo(), null, mediaEl);
       }
     }
 
     function positionBar() {
       if (dismissed || isPanelExcluded()) return;
-      const rect = mediaEl.getBoundingClientRect();
-      if (!isMediaVisibleEnough(rect)) {
-        wrap.style.display = "none";
+      const isMenuOpenHere = Boolean(activeDropdown && activeTrigger === mainBtn);
+      // Never move or hide the bar while user cursor is on it or quality menu is open (prevents YouTube Home flicker)
+      if (wrapHovered || isMenuOpenHere) {
+        if (wrap.style.display === "none") wrap.style.display = "flex";
         return;
       }
+      const rect = mediaEl.getBoundingClientRect();
+      if (!isMediaVisibleEnough(rect)) {
+        scheduleHide(300);
+        return;
+      }
+      clearTimeout(hideTimer);
       const topPos = rect.top < 58 ? Math.min(rect.bottom - 38, 64) : rect.top + 8;
       wrap.style.top = `${Math.max(8, topPos)}px`;
       wrap.style.left = `${Math.max(8, Math.min(window.innerWidth - 210, rect.right - 205))}px`;
@@ -697,7 +903,9 @@
     function scheduleHide(delayMs) {
       clearTimeout(hideTimer);
       hideTimer = setTimeout(() => {
-        if (!activeDropdown) wrap.style.display = "none";
+        if (!wrapHovered && (!activeDropdown || activeTrigger !== mainBtn)) {
+          wrap.style.display = "none";
+        }
       }, delayMs);
     }
 
@@ -725,15 +933,21 @@
       warmup();
     });
     mediaEl.addEventListener("mouseleave", () => scheduleHide(1200));
-    mediaEl.addEventListener("loadedmetadata", () => { setTimeout(warmup, 250); });
+    mediaEl.addEventListener("playing", () => { positionBar(); });
+    mediaEl.addEventListener("loadedmetadata", () => { lastValidInfo = null; positionBar(); setTimeout(warmup, 250); });
     wrap.addEventListener("mouseenter", () => {
+      wrapHovered = true;
       clearTimeout(hideTimer);
       warmup();
     });
-    wrap.addEventListener("mouseleave", () => scheduleHide(900));
+    wrap.addEventListener("mouseleave", () => {
+      wrapHovered = false;
+      scheduleHide(900);
+    });
 
-    // Immediate background pre-fetch for the main player
-    setTimeout(warmup, 600);
+    // Show & pre-fetch immediately when preview/player mounts under cursor
+    setTimeout(positionBar, 60);
+    setTimeout(warmup, 100);
 
     mainBtn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -764,22 +978,64 @@
         "color: #0f172a"
       ].join(";");
 
-      menu.innerHTML = `<div style="padding:12px 14px;color:#475569;font-weight:500;">⏳ Loading available video qualities...</div>`;
       document.body.appendChild(menu);
       activeDropdown = menu;
       activeTrigger = mainBtn;
 
       const pageUrl = window.location.href;
-      const mediaInfo = getMediaInfo(mediaEl);
+      const mediaInfo = resolveStableInfo();
       const targetUrl = mediaInfo.targetUrl;
-      const cacheKey = mediaInfo.blobUrl || targetUrl;
+      const cacheKey = getCanonicalCacheKey(mediaInfo, detectRichPageTitle(mediaEl));
 
       const loadFormats = () => {
-        const freshInfo = getMediaInfo(mediaEl);
+        const freshInfo = resolveStableInfo();
+        const freshKey = getCanonicalCacheKey(freshInfo, detectRichPageTitle(mediaEl));
+        const cachedEntry = formatCache.get(freshKey) || formatCache.get(cacheKey);
+        if (cachedEntry && (Date.now() - cachedEntry.ts < 300000)) {
+          renderDropdownMenu(menu, cachedEntry.data, freshInfo.targetUrl, pageUrl);
+          return;
+        }
+
+        let gotRealFormats = false;
+        let instantTimer = null;
         menu.innerHTML = `<div style="padding:12px 14px;color:#475569;font-weight:500;">⏳ Loading available video qualities...</div>`;
+
+        // 0ms fast in-page streamingData path on YouTube (no bridge roundtrip delay)
+        const isYtTarget = Boolean(getYouTubeVideoId(freshInfo.targetUrl));
+        if (isYtTarget) {
+          readYouTubePageData(freshInfo.targetUrl).then((pd) => {
+            if (!activeDropdown || activeDropdown !== menu || gotRealFormats) return;
+            const localData = buildInstantMenuFromPageData(pd);
+            if (localData) {
+              gotRealFormats = true;
+              clearTimeout(instantTimer);
+              formatCache.set(freshKey, { ts: Date.now(), data: localData });
+              renderDropdownMenu(menu, localData, freshInfo.targetUrl, pageUrl);
+            }
+          });
+          // Never stall on "Loading..." past 60ms on YouTube: render instant selectable qualities immediately
+          instantTimer = setTimeout(() => {
+            if (!activeDropdown || activeDropdown !== menu || gotRealFormats) return;
+            const quickData = buildInstantYouTubeMenuData(freshInfo.targetUrl, mediaEl);
+            renderDropdownMenu(menu, quickData, freshInfo.targetUrl, pageUrl);
+            const note = document.createElement("div");
+            note.style.cssText = "padding:4px 14px 6px;font-size:10px;color:#64748b;border-top:1px solid #f1f5f9;background:#f8fafc;";
+            note.textContent = "🔄 Checking exact file sizes...";
+            menu.appendChild(note);
+          }, 60);
+        }
+
         fetchFormatsCached(freshInfo, (resp) => {
+          clearTimeout(instantTimer);
           if (!activeDropdown || activeDropdown !== menu) return;
           if (!resp?.ok || !Array.isArray(resp?.data?.options) || resp.data.options.length === 0) {
+            if (isYtTarget && gotRealFormats) return;
+            if (isYtTarget && resp?.offline !== true && !resp?.invalidated) {
+              // Keep instant clickable YouTube qualities usable even while yt-dlp failed/timed out
+              const quickData = buildInstantYouTubeMenuData(freshInfo.targetUrl, mediaEl);
+              renderDropdownMenu(menu, quickData, freshInfo.targetUrl, pageUrl);
+              return;
+            }
             if (resp?.invalidated) {
               menu.innerHTML = `
                 <div style="padding:12px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;">
@@ -807,12 +1063,13 @@
               rb.addEventListener("click", (ev) => {
                 ev.stopPropagation();
                 formatCache.delete(cacheKey);
-                formatCache.delete(freshInfo.blobUrl || freshInfo.targetUrl);
+                formatCache.delete(freshKey);
                 loadFormats();
               });
             }
             return;
           }
+          gotRealFormats = true;
           renderDropdownMenu(menu, resp.data, freshInfo.targetUrl, pageUrl);
         }, mediaEl);
       };
@@ -820,14 +1077,16 @@
     });
 
     // Reset & pre-warm on SPA navigation
-    setInterval(() => {
+    const handleSpaNav = () => {
       if (window.location.href !== lastPageUrl) {
         lastPageUrl = window.location.href;
         dismissed = false;
         closeDropdown();
         setTimeout(warmup, 700);
       }
-    }, 1000);
+    };
+    window.addEventListener("yt-navigate-finish", handleSpaNav);
+    setInterval(handleSpaNav, 800);
   }
 
   const trackedPlayers = [];
@@ -874,6 +1133,24 @@
 
   function scanMedia() {
     walkAndScanMedia(document);
+  }
+
+  let lastHoverCardHref = "";
+  let lastCardWarmTime = 0;
+  if (/youtube\.com/i.test(window.location.hostname || "")) {
+    document.addEventListener("pointerover", (e) => {
+      const now = Date.now();
+      if (now - lastCardWarmTime < 250) return;
+      const t = e.target;
+      const card = t && t.closest && t.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer");
+      if (!card) return;
+      const link = card.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
+      if (link && link.href && link.href !== lastHoverCardHref) {
+        lastHoverCardHref = link.href;
+        lastCardWarmTime = now;
+        fetchFormatsCached({ targetUrl: link.href, mediaSrc: "", blobUrl: "" }, null, null);
+      }
+    }, { passive: true });
   }
 
   const mediaObserver = new MutationObserver(scanMedia);

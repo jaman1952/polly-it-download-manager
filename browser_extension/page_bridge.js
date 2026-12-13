@@ -60,10 +60,24 @@
     let data = null;
 
     try {
-      const player = document.getElementById("movie_player");
-      let pr = player && typeof player.getPlayerResponse === "function" ? player.getPlayerResponse() : null;
-      if (pr && expectedId && pr.videoDetails?.videoId && pr.videoDetails.videoId !== expectedId) {
-        pr = null;
+      const candidates = [
+        document.getElementById("inline-preview-player"),
+        document.getElementById("movie_player"),
+        document.getElementById("shorts-player"),
+        ...Array.from(document.querySelectorAll("ytd-video-preview #inline-preview-player, ytd-video-preview #movie_player, ytd-player"))
+      ].filter(Boolean);
+      let pr = null;
+      for (const el of candidates) {
+        try {
+          const pObj = typeof el.getPlayerResponse === "function"
+            ? el
+            : (typeof el.getPlayer === "function" ? el.getPlayer() : null);
+          const cand = pObj && typeof pObj.getPlayerResponse === "function" ? pObj.getPlayerResponse() : null;
+          if (!cand || !cand.streamingData) continue;
+          if (expectedId && cand.videoDetails?.videoId && cand.videoDetails.videoId !== expectedId) continue;
+          pr = cand;
+          break;
+        } catch {}
       }
       if (!pr && window.ytInitialPlayerResponse) {
         const initPr = window.ytInitialPlayerResponse;

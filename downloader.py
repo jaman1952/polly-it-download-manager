@@ -20,7 +20,18 @@ from typing import Callable
 
 import requests
 
-from app_config import BASE_DIR, DATA_DIR, RESOURCE_DIR, categorize_filename, get_temp_dir, play_sound_event
+from app_config import (
+    APP_VERSION,
+    BASE_DIR,
+    DATA_DIR,
+    GITHUB_RELEASES_API,
+    GITHUB_RELEASES_WEB,
+    GITHUB_REPO,
+    RESOURCE_DIR,
+    categorize_filename,
+    get_temp_dir,
+    play_sound_event,
+)
 from storage import DownloadItem, StorageManager
 
 VIDEO_PAGE_DOMAINS = (
@@ -149,15 +160,27 @@ def _is_generic_media_stem(stem: str) -> bool:
 
 
 def _parse_content_disposition(cd: str) -> str:
-    """Extract clean decoded filename from a Content-Disposition header value."""
+    """Extract clean decoded filename from a Content-Disposition header value (handles unquoted spaces)."""
     if not cd:
         return ""
-    match_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^\s;\"']+)", cd)
+    match_star = re.search(
+        r"filename\*\s*=\s*(?:[a-zA-Z0-9_-]+''[^'\"]*''|[a-zA-Z0-9_-]+'')?([^;]+)",
+        cd,
+        re.IGNORECASE,
+    )
     if match_star:
-        return urllib.parse.unquote(match_star.group(1).strip('"\''))
-    match = re.search(r'filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)', cd)
+        raw = match_star.group(1).strip().strip('"\'').strip()
+        if raw:
+            return urllib.parse.unquote(raw)
+    match = re.search(
+        r"""filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;]+))""",
+        cd,
+        re.IGNORECASE,
+    )
     if match:
-        return urllib.parse.unquote((match.group(1) or match.group(2) or "").strip('"\''))
+        raw = (match.group(1) or match.group(2) or match.group(3) or "").strip().strip('"\'').strip()
+        if raw:
+            return urllib.parse.unquote(raw)
     return ""
 
 
@@ -2754,6 +2777,221 @@ class DownloadManagerEngine:
                 play_sound_event("queue_complete", self.get_settings())
                 if self.on_queue_complete:
                     self.on_queue_complete(queue_name, qcfg)
+
+
+def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
+    """Parse a semantic version string such as 'v2.1.2' into a comparable int tuple."""
+    import re
+
+    clean = str(version_str or "").strip().lstrip("vV")
+    parts = [int(x) for x in re.findall(r"\d+", clean)[:4]]
+    return tuple(parts) if parts else (0,)
+
+
+def _is_newer_version(candidate: str, current: str) -> bool:
+    """Return True if candidate version is strictly greater than current version."""
+    c_parts = list(_parse_version_tuple(candidate))
+    cur_parts = list(_parse_version_tuple(current))
+    max_len = max(len(c_parts), len(cur_parts))
+    c_parts.extend([0] * (max_len - len(c_parts)))
+    cur_parts.extend([0] * (max_len - len(cur_parts)))
+    return tuple(c_parts) > tuple(cur_parts)
+
+
+def check_for_app_update(settings: dict | None = None, timeout: int = 12) -> dict:
+    """Check GitHub Releases for a newer version of Polly IT Download Manager."""
+    import re
+
+    result = {
+        "ok": False,
+        "update_available": False,
+        "current_version": APP_VERSION,
+        "latest_version": APP_VERSION,
+        "release_name": "",
+        "notes": "",
+        "published_at": "",
+        "html_url": GITHUB_RELEASES_WEB,
+        "installer_url": "",
+        "installer_name": "Polly_IT_Download_Manager_Setup.exe",
+        "installer_size": 0,
+        "error": "",
+    }
+
+    session, proxies = build_session_and_proxies(GITHUB_RELEASES_API, settings)
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+
+    api_error = ""
+    try:
+        resp = session.get(
+            GITHUB_RELEASES_API,
+            headers=headers,
+            proxies=proxies,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json() if resp.content else {}
+            tag = str(data.get("tag_name") or "").strip()
+            latest_ver = tag.lstrip("vV").strip() or APP_VERSION
+            assets = data.get("assets") or []
+            installer_url = ""
+            installer_name = "Polly_IT_Download_Manager_Setup.exe"
+            installer_size = 0
+            fallback_exe = None
+            for asset in assets:
+                a_name = str(asset.get("name") or "")
+                a_url = str(asset.get("browser_download_url") or "")
+                a_size = int(asset.get("size") or 0)
+                if not a_url:
+                    continue
+                if a_name.lower() == "polly_it_download_manager_setup.exe" or (
+                    a_name.lower().endswith(".exe") and "setup" in a_name.lower()
+                ):
+                    installer_url = a_url
+                    installer_name = a_name
+                    installer_size = a_size
+                    break
+                if a_name.lower().endswith(".exe") and fallback_exe is None:
+                    fallback_exe = (a_url, a_name, a_size)
+            if not installer_url and fallback_exe:
+                installer_url, installer_name, installer_size = fallback_exe
+            if not installer_url and tag:
+                installer_url = f"{GITHUB_RELEASES_WEB}/download/{tag}/Polly_IT_Download_Manager_Setup.exe"
+
+            result.update(
+                {
+                    "ok": True,
+                    "latest_version": latest_ver,
+                    "update_available": _is_newer_version(latest_ver, APP_VERSION),
+                    "release_name": str(data.get("name") or f"v{latest_ver}"),
+                    "notes": str(data.get("body") or "").strip(),
+                    "published_at": str(data.get("published_at") or ""),
+                    "html_url": str(data.get("html_url") or GITHUB_RELEASES_WEB),
+                    "installer_url": installer_url,
+                    "installer_name": installer_name,
+                    "installer_size": installer_size,
+                    "error": "",
+                }
+            )
+            return result
+        api_error = f"HTTP {resp.status_code}"
+    except Exception as exc:
+        api_error = str(exc)
+
+    # Fallback via GitHub /releases/latest redirect (resilient against API rate limits)
+    try:
+        web_session, web_proxies = build_session_and_proxies(GITHUB_RELEASES_WEB, settings)
+        w_resp = web_session.get(
+            f"{GITHUB_RELEASES_WEB}/latest",
+            headers={"User-Agent": USER_AGENT},
+            proxies=web_proxies,
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        m = re.search(r"/releases/tag/([^/?#]+)", str(w_resp.url or ""))
+        if m:
+            tag = m.group(1).strip()
+            latest_ver = tag.lstrip("vV").strip() or APP_VERSION
+            installer_url = f"{GITHUB_RELEASES_WEB}/download/{tag}/Polly_IT_Download_Manager_Setup.exe"
+            installer_size = 0
+            try:
+                head_r = web_session.head(
+                    installer_url,
+                    headers={"User-Agent": USER_AGENT},
+                    proxies=web_proxies,
+                    timeout=8,
+                    allow_redirects=True,
+                )
+                if head_r.ok and head_r.headers.get("Content-Length"):
+                    installer_size = int(head_r.headers["Content-Length"])
+            except Exception:
+                pass
+            result.update(
+                {
+                    "ok": True,
+                    "latest_version": latest_ver,
+                    "update_available": _is_newer_version(latest_ver, APP_VERSION),
+                    "release_name": f"v{latest_ver}",
+                    "notes": "",
+                    "html_url": str(w_resp.url or GITHUB_RELEASES_WEB),
+                    "installer_url": installer_url,
+                    "installer_name": "Polly_IT_Download_Manager_Setup.exe",
+                    "installer_size": installer_size,
+                    "error": "",
+                }
+            )
+            return result
+        result["error"] = api_error or f"Unexpected redirect URL: {w_resp.url}"
+    except Exception as exc:
+        result["error"] = api_error or str(exc)
+
+    return result
+
+
+def download_app_update_installer(
+    url: str,
+    dest_path: str | None = None,
+    settings: dict | None = None,
+    progress_cb=None,
+    cancel_check=None,
+) -> str:
+    """Download the Windows setup executable update to a local file and verify PE magic bytes."""
+    import os
+    import tempfile
+
+    if not url:
+        raise ValueError("Missing installer download URL.")
+
+    if not dest_path:
+        dest_path = os.path.join(
+            tempfile.gettempdir(), "Polly_IT_Download_Manager_Setup_update.exe"
+        )
+    part_path = f"{dest_path}.part"
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+
+    session, proxies = build_session_and_proxies(url, settings)
+    try:
+        with session.get(
+            url,
+            headers={"User-Agent": USER_AGENT},
+            proxies=proxies,
+            stream=True,
+            timeout=(15, 60),
+            allow_redirects=True,
+        ) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with open(part_path, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=128 * 1024):
+                    if cancel_check and cancel_check():
+                        raise InterruptedError("Update download cancelled.")
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(downloaded, total)
+
+        if not os.path.exists(part_path) or os.path.getsize(part_path) < 1024:
+            raise ValueError("Downloaded installer file is empty or incomplete.")
+        with open(part_path, "rb") as check_fh:
+            magic = check_fh.read(2)
+        if magic != b"MZ":
+            raise ValueError("Downloaded file is not a valid Windows executable (.exe).")
+
+        os.replace(part_path, dest_path)
+        return dest_path
+    except Exception:
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except Exception:
+            pass
+        raise
+
 
     def cleanup_part_files(self, item: DownloadItem) -> None:
         if item.id is None:

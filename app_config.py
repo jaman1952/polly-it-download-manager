@@ -8,7 +8,10 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Polly IT Download Manager"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
+GITHUB_REPO = "jaman1952/polly-it-download-manager"
+GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases"
 
 IS_FROZEN = getattr(sys, "frozen", False)
 BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
@@ -154,6 +157,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "intercept_all_downloads": True,
     "first_priority_capture": True,
     "launch_on_startup": True,
+    "auto_check_updates": True,
+    "skip_update_version": "",
+    "last_update_check": 0.0,
     "start_minimized": False,
     "minimize_to_tray": True,
     "close_to_tray": True,

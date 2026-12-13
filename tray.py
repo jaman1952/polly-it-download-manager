@@ -25,6 +25,7 @@ class SystemTrayIcon:
         on_speed_limiter: Callable[[], None],
         on_options: Callable[[], None],
         on_exit: Callable[[], None],
+        on_check_updates: Callable[[], None] | None = None,
     ) -> None:
         self.tooltip = tooltip[:120]
         self.on_show = on_show
@@ -36,6 +37,7 @@ class SystemTrayIcon:
         self.on_speed_limiter = on_speed_limiter
         self.on_options = on_options
         self.on_exit = on_exit
+        self.on_check_updates = on_check_updates
         self._thread: threading.Thread | None = None
         self._hwnd = 0
         self._hicon = 0
@@ -213,6 +215,7 @@ class SystemTrayIcon:
                 1007: self.on_speed_limiter,
                 1008: self.on_options,
                 1009: self.on_exit,
+                1010: self.on_check_updates,
             }
 
             def show_menu(hwnd) -> None:
@@ -227,6 +230,8 @@ class SystemTrayIcon:
                 user32.AppendMenuW(hmenu, MF_STRING, 1006, "Show / Hide Drop Basket")
                 user32.AppendMenuW(hmenu, MF_STRING, 1007, "Speed Limiter...")
                 user32.AppendMenuW(hmenu, MF_STRING, 1008, "Options...")
+                if self.on_check_updates:
+                    user32.AppendMenuW(hmenu, MF_STRING, 1010, "Check for Updates...")
                 user32.AppendMenuW(hmenu, MF_SEPARATOR, 0, None)
                 user32.AppendMenuW(hmenu, MF_STRING, 1009, "Exit")
 
@@ -237,7 +242,7 @@ class SystemTrayIcon:
                     hmenu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, None
                 )
                 user32.DestroyMenu(hmenu)
-                if cmd in actions:
+                if cmd in actions and actions[cmd]:
                     actions[cmd]()
 
             def wnd_proc(hwnd, msg, wparam, lparam):

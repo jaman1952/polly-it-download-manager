@@ -8,6 +8,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 import webbrowser
@@ -53,10 +54,11 @@ from dialogs import (
     ShutdownCountdownDialog,
     SiteGrabberDialog,
     SpeedLimiterDialog,
+    UpdateAvailableDialog,
     center_window,
     show_about_dialog,
 )
-from downloader import DownloadManagerEngine, extract_filename_from_headers_or_url
+from downloader import DownloadManagerEngine, check_for_app_update, extract_filename_from_headers_or_url
 from icons import IconStore
 from storage import DownloadItem, GrabberProject, StorageManager
 from tray import SystemTrayIcon
@@ -180,6 +182,9 @@ class PollyITDownloadManager(tk.Tk):
         self._tray_suppress_unmap = False
         self.bind("<Unmap>", self._on_main_unmap)
 
+        self._update_check_inflight = False
+        self._update_dialog: UpdateAvailableDialog | None = None
+
         self.tray = SystemTrayIcon(
             tooltip=f"{APP_NAME} {APP_VERSION}",
             on_show=lambda: self.after(0, self._restore_from_tray),
@@ -190,6 +195,7 @@ class PollyITDownloadManager(tk.Tk):
             on_drop_basket=lambda: self.after(0, self.action_toggle_drop_basket),
             on_speed_limiter=lambda: self.after(0, self.action_speed_limiter_dialog),
             on_options=lambda: self.after(0, self.action_options),
+            on_check_updates=lambda: self.after(0, self.action_check_updates),
             on_exit=lambda: self.after(0, self._force_exit),
         )
         self.tray.start()
@@ -199,6 +205,8 @@ class PollyITDownloadManager(tk.Tk):
 
         self.after(40, self._poll_ui_queue)
         self.after(1500, self._periodic_checks)
+        self.after(3000, self._cleanup_temp_updater)
+        self.after(5000, lambda: self._check_updates_async(manual=False))
         self.after(1200, self._run_startup_queues)
 
     def _enqueue_ui_event(self, kind: str, payload: object) -> None:
@@ -922,27 +930,31 @@ class PollyITDownloadManager(tk.Tk):
         return (q_mark, size_str, status_str, eta_str, rate_str, item.last_try, item.description, item.save_dir, item.category)
 
     def _sort_key_fn(self, item: DownloadItem):
+        ts = float(item.created_at or 0.0)
+        did = int(item.id or 0)
+        # Keep newest/most-recently-completed items first in tie-breaks for both asc & desc sorts
+        tie = (ts, did) if self._sort_reverse else (-ts, -did)
         if self._sort_key == "name":
-            return item.filename.lower()
+            return (item.filename.lower(), *tie)
         if self._sort_key == "q":
-            return (0 if item.in_queue else 1, (item.queue_name or "").lower())
+            return (0 if item.in_queue else 1, (item.queue_name or "").lower(), *tie)
         if self._sort_key == "size":
-            return item.total_size
+            return (item.total_size, *tie)
         if self._sort_key == "status":
-            return item.status
+            return (item.status, *tie)
         if self._sort_key == "time_left":
-            return item.eta if item.eta is not None else 9e9
+            return (item.eta if item.eta is not None else 9e9, *tie)
         if self._sort_key == "rate":
-            return item.speed
+            return (item.speed, *tie)
         if self._sort_key in ("id", "last_try"):
-            return (float(item.created_at or 0.0), int(item.id or 0))
+            return (ts, did)
         if self._sort_key == "description":
-            return (item.description or "").lower()
+            return ((item.description or "").lower(), *tie)
         if self._sort_key == "save_dir":
-            return (item.save_dir or "").lower()
+            return ((item.save_dir or "").lower(), *tie)
         if self._sort_key == "category":
-            return (item.category or "").lower()
-        return (float(item.created_at or 0.0), int(item.id or 0))
+            return ((item.category or "").lower(), *tie)
+        return (ts, did)
 
     def _update_sort_headings(self) -> None:
         arrow = " ▼" if self._sort_reverse else " ▲"
@@ -1149,15 +1161,28 @@ class PollyITDownloadManager(tk.Tk):
             return
         self.sidebar_menu.tk_popup(event.x_root, event.y_root)
 
-    def _on_table_double_click(self, _event=None) -> None:
+    def _on_table_double_click(self, event=None) -> str | None:
+        if event is not None:
+            try:
+                region = self.table.identify_region(event.x, event.y)
+                if region not in ("tree", "cell"):
+                    return None
+                row_id = self.table.identify_row(event.y)
+                if not row_id:
+                    return None
+                if self.table.selection() != (row_id,):
+                    self.table.selection_set(row_id)
+            except Exception:
+                pass
         sel = self._selected_items()
         if not sel:
-            return
+            return None
         item = sel[0]
-        if item.status == "Complete":
-            self.action_open_file()
-        else:
+        if item.status == "Downloading" or getattr(item, "merge_pct", -1.0) >= 0:
             self._open_progress_window(item)
+        else:
+            self.action_properties()
+        return "break"
 
     def _on_table_right_click(self, event: tk.Event) -> None:
         row_id = self.table.identify_row(event.y)
@@ -1474,6 +1499,32 @@ class PollyITDownloadManager(tk.Tk):
 
         RefreshUrlDialog(self, item, on_apply)
 
+    def _move_download_item(self, item: DownloadItem, new_name: str, new_dir: str) -> bool:
+        """Move/rename a download file on disk (when complete) and persist new location."""
+        old_path = item.full_path
+        try:
+            os.makedirs(new_dir, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Move Failed", str(exc), parent=self)
+            return False
+        new_path = os.path.join(new_dir, new_name)
+        if (
+            item.status == "Complete"
+            and os.path.exists(old_path)
+            and os.path.normpath(old_path) != os.path.normpath(new_path)
+        ):
+            try:
+                shutil.move(old_path, new_path)
+            except OSError as exc:
+                messagebox.showerror("Move Failed", str(exc), parent=self)
+                return False
+        item.filename = new_name
+        item.save_dir = new_dir
+        item.category = categorize_filename(new_name, self.settings)
+        self.storage.update_download(item)
+        self._refresh_table()
+        return True
+
     def action_move_rename(self) -> None:
         sel = self._selected_items()
         if not sel:
@@ -1483,23 +1534,11 @@ class PollyITDownloadManager(tk.Tk):
             messagebox.showinfo("Active Download", "Pause the download before moving or renaming.", parent=self)
             return
 
-        def on_apply(new_name: str, new_dir: str) -> None:
-            old_path = item.full_path
-            os.makedirs(new_dir, exist_ok=True)
-            new_path = os.path.join(new_dir, new_name)
-            if item.status == "Complete" and os.path.exists(old_path) and os.path.normpath(old_path) != os.path.normpath(new_path):
-                try:
-                    shutil.move(old_path, new_path)
-                except OSError as exc:
-                    messagebox.showerror("Move Failed", str(exc), parent=self)
-                    return
-            item.filename = new_name
-            item.save_dir = new_dir
-            item.category = categorize_filename(new_name, self.settings)
-            self.storage.update_download(item)
-            self._refresh_table()
-
-        MoveRenameDialog(self, item, on_apply)
+        MoveRenameDialog(
+            self,
+            item,
+            lambda new_name, new_dir: self._move_download_item(item, new_name, new_dir),
+        )
 
     def action_options(self) -> None:
         def on_save(new_settings: dict) -> None:
@@ -2063,6 +2102,7 @@ class PollyITDownloadManager(tk.Tk):
             sel[0],
             settings=self.settings,
             on_save=lambda it: (self.storage.update_download(it), self._refresh_table()),
+            on_move=self._move_download_item,
         )
 
     def action_show_shortcuts(self) -> None:
@@ -2076,16 +2116,127 @@ class PollyITDownloadManager(tk.Tk):
             "F3       Find next match\n"
             "F5       Refresh downloads table\n"
             "Del      Remove selected download(s)\n"
-            "Double-Click   Open file (if complete) or Progress Window",
+            "Double-Click   File Properties (or Progress Window while downloading)",
             parent=self,
         )
 
     def action_check_updates(self) -> None:
-        messagebox.showinfo(
-            "Check for Updates",
-            f"You are running {APP_NAME} v{APP_VERSION}.\nNo newer updates were found.",
-            parent=self,
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    self._update_dialog.deiconify()
+                    self._update_dialog.lift()
+                    self._update_dialog.focus_force()
+                    return
+            except Exception:
+                self._update_dialog = None
+        self._check_updates_async(manual=True)
+
+    def _check_updates_async(self, manual: bool = False) -> None:
+        if not manual:
+            # Re-check periodically in case PIDM stays running in the tray across days.
+            self.after(6 * 3600 * 1000, lambda: self._check_updates_async(manual=False))
+            if not bool(self.settings.get("auto_check_updates", True)):
+                return
+            last_ts = float(self.settings.get("last_update_check") or 0.0)
+            if last_ts > 0.0 and (time.time() - last_ts) < 24 * 3600:
+                return
+
+        if self._update_check_inflight:
+            return
+        self._update_check_inflight = True
+        settings_snap = dict(self.settings)
+
+        def _worker() -> None:
+            info = check_for_app_update(settings=settings_snap)
+            try:
+                self.after(0, lambda res=info: self._on_update_check_done(res, manual=manual))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="check-app-updates").start()
+
+    def _on_update_check_done(self, info: dict, manual: bool = False) -> None:
+        self._update_check_inflight = False
+        if not info.get("ok"):
+            if manual:
+                err = str(info.get("error") or "Unable to reach GitHub Releases.")
+                messagebox.showwarning(
+                    "Check for Updates",
+                    f"Could not check for updates right now.\n\nDetails: {err}",
+                    parent=self,
+                )
+            return
+
+        self.settings["last_update_check"] = time.time()
+        self.storage.save_settings(self.settings)
+
+        if not info.get("update_available"):
+            if manual:
+                messagebox.showinfo(
+                    "Check for Updates",
+                    f"You are running the latest version of {APP_NAME} (v{APP_VERSION}).",
+                    parent=self,
+                )
+            return
+
+        latest = str(info.get("latest_version") or "").strip()
+        skipped = str(self.settings.get("skip_update_version") or "").strip()
+        if not manual and skipped and skipped == latest:
+            return
+
+        try:
+            self.tray.show_notification(
+                f"{APP_NAME} Update Available",
+                f"Version v{latest} is ready to download and install.",
+            )
+        except Exception:
+            pass
+
+        self._show_update_dialog(info, allow_skip=not manual)
+
+    def _skip_update_version(self, version: str) -> None:
+        self.settings["skip_update_version"] = str(version or "").strip()
+        self.storage.save_settings(self.settings)
+
+    def _show_update_dialog(self, info: dict, allow_skip: bool = True) -> None:
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    self._update_dialog.deiconify()
+                    self._update_dialog.lift()
+                    self._update_dialog.focus_force()
+                    return
+            except Exception:
+                self._update_dialog = None
+
+        dlg = UpdateAvailableDialog(
+            self,
+            update_info=info,
+            settings=self.settings,
+            on_skip_version=self._skip_update_version,
+            on_install_started=self._force_exit,
+            allow_skip=allow_skip,
         )
+        self._update_dialog = dlg
+        dlg.bind("<Destroy>", lambda _e: self._on_update_dialog_closed(dlg), add="+")
+
+    def _on_update_dialog_closed(self, dlg: object) -> None:
+        if self._update_dialog is dlg:
+            self._update_dialog = None
+
+    def _cleanup_temp_updater(self) -> None:
+        import tempfile
+
+        base = os.path.join(
+            tempfile.gettempdir(), "Polly_IT_Download_Manager_Setup_update.exe"
+        )
+        for p in (base, f"{base}.part"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Tray & Lifecycle

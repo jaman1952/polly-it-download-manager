@@ -286,16 +286,17 @@ try {
 
 function parseContentDisposition(cd) {
   if (!cd) return "";
-  try {
-    const mStar = /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^\s;"']+)/i.exec(cd);
-    if (mStar && mStar[1]) {
-      return decodeURIComponent(mStar[1].replace(/^["']|["']$/g, ""));
-    }
-    const mPlain = /filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i.exec(cd);
-    if (mPlain) {
-      return decodeURIComponent((mPlain[1] || mPlain[2] || "").replace(/^["']|["']$/g, ""));
-    }
-  } catch {}
+  const safeDecode = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
+  const mStar = /filename\*\s*=\s*(?:[a-z0-9_-]*'[^']*'|utf-8'')?([^;]+)/i.exec(cd);
+  if (mStar && mStar[1]) {
+    const raw = mStar[1].trim().replace(/^["']|["']$/g, "").trim();
+    if (raw) return safeDecode(raw);
+  }
+  const mPlain = /filename\s*=\s*(?:"([^"]+)"|'([^']+)'|([^;]+))/i.exec(cd);
+  if (mPlain) {
+    const raw = (mPlain[1] || mPlain[2] || mPlain[3] || "").trim().replace(/^["']|["']$/g, "").trim();
+    if (raw) return safeDecode(raw);
+  }
   return "";
 }
 
@@ -1377,9 +1378,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const sniffed = getSniffedStreamsObject(tabId);
     const latestSniffUrl = sniffed?._media?.[0]?.url || "";
     const hasPageFormats = Boolean(msg.pageData && Array.isArray(msg.pageData.formats) && msg.pageData.formats.length > 0);
-    const cacheKey = `${msg.blobMeta?.url || msg.mediaSrc || msg.url}|${latestSniffUrl}|${msg.pageTitle || ""}`;
+    let ytVidKey = "";
+    try {
+      const uObj = new URL(msg.url || "");
+      if (/youtube\.com|youtu\.be/i.test(uObj.hostname)) {
+        const vParam = uObj.searchParams.get("v");
+        const sMatch = uObj.pathname.match(/\/shorts\/([A-Za-z0-9_-]{6,})/);
+        const bId = uObj.hostname === "youtu.be" ? uObj.pathname.slice(1).split("/")[0] : "";
+        const vid = vParam || (sMatch && sMatch[1]) || bId || "";
+        if (vid) ytVidKey = `yt:${vid}`;
+      }
+    } catch {}
+    const cacheKey = ytVidKey || `${msg.blobMeta?.url || msg.mediaSrc || msg.url}|${latestSniffUrl}|${msg.pageTitle || ""}`;
     const cached = bgFormatCache.get(cacheKey);
-    if (!hasPageFormats && !msg.blobMeta?.ok && cached && Date.now() - cached.ts < 300000) {
+    if (!msg.blobMeta?.ok && cached && Date.now() - cached.ts < 300000) {
       sendResponse({ ok: true, data: cached.data });
       return false;
     }

@@ -41,6 +41,7 @@ from dialogs import (
     BatchDownloadDialog,
     BrowserIntegrationDialog,
     CategoryDialog,
+    CheckingUpdatesDialog,
     ChecksumDialog,
     ColumnsDialog,
     DownloadCompleteDialog,
@@ -184,6 +185,8 @@ class PollyITDownloadManager(tk.Tk):
 
         self._update_check_inflight = False
         self._update_dialog: UpdateAvailableDialog | None = None
+        self._checking_dialog: CheckingUpdatesDialog | None = None
+        self._checking_cancelled = False
 
         self.tray = SystemTrayIcon(
             tooltip=f"{APP_NAME} {APP_VERSION}",
@@ -2132,6 +2135,21 @@ class PollyITDownloadManager(tk.Tk):
                 self._update_dialog = None
         self._check_updates_async(manual=True)
 
+    def _cancel_checking_updates(self) -> None:
+        self._checking_cancelled = True
+        self._checking_dialog = None
+
+    def _close_checking_dialog(self) -> None:
+        dlg = self._checking_dialog
+        self._checking_dialog = None
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.progress.stop()
+                    dlg.destroy()
+            except Exception:
+                pass
+
     def _check_updates_async(self, manual: bool = False) -> None:
         if not manual:
             # Re-check periodically in case PIDM stays running in the tray across days.
@@ -2142,22 +2160,63 @@ class PollyITDownloadManager(tk.Tk):
             if last_ts > 0.0 and (time.time() - last_ts) < 24 * 3600:
                 return
 
+        if manual:
+            self._checking_cancelled = False
+            if self._checking_dialog is not None:
+                try:
+                    if self._checking_dialog.winfo_exists():
+                        self._checking_dialog.lift()
+                        self._checking_dialog.focus_force()
+                        return
+                except Exception:
+                    self._checking_dialog = None
+            if not self._update_check_inflight:
+                self._checking_dialog = CheckingUpdatesDialog(
+                    self, on_cancel=self._cancel_checking_updates
+                )
+
         if self._update_check_inflight:
             return
         self._update_check_inflight = True
+        started_at = time.monotonic()
         settings_snap = dict(self.settings)
 
         def _worker() -> None:
             info = check_for_app_update(settings=settings_snap)
             try:
-                self.after(0, lambda res=info: self._on_update_check_done(res, manual=manual))
+                self.after(
+                    0,
+                    lambda res=info: self._on_update_check_done(
+                        res, manual=manual, started_at=started_at
+                    ),
+                )
             except Exception:
                 pass
 
         threading.Thread(target=_worker, daemon=True, name="check-app-updates").start()
 
-    def _on_update_check_done(self, info: dict, manual: bool = False) -> None:
+    def _on_update_check_done(
+        self, info: dict, manual: bool = False, started_at: float = 0.0
+    ) -> None:
         self._update_check_inflight = False
+        if manual and self._checking_cancelled:
+            self._close_checking_dialog()
+            return
+
+        if manual and started_at > 0.0:
+            elapsed_ms = (time.monotonic() - started_at) * 1000.0
+            if elapsed_ms < 700.0 and self._checking_dialog is not None:
+                delay_ms = max(1, int(700.0 - elapsed_ms))
+                self.after(
+                    delay_ms,
+                    lambda res=info: self._on_update_check_done(
+                        res, manual=True, started_at=0.0
+                    ),
+                )
+                return
+
+        self._close_checking_dialog()
+
         if not info.get("ok"):
             if manual:
                 err = str(info.get("error") or "Unable to reach GitHub Releases.")
@@ -2171,16 +2230,17 @@ class PollyITDownloadManager(tk.Tk):
         self.settings["last_update_check"] = time.time()
         self.storage.save_settings(self.settings)
 
+        latest = str(info.get("latest_version") or APP_VERSION).strip()
         if not info.get("update_available"):
             if manual:
                 messagebox.showinfo(
                     "Check for Updates",
-                    f"You are running the latest version of {APP_NAME} (v{APP_VERSION}).",
+                    f"You are running the latest version of {APP_NAME} (v{APP_VERSION}).\n\n"
+                    f"Latest release on GitHub: v{latest}",
                     parent=self,
                 )
             return
 
-        latest = str(info.get("latest_version") or "").strip()
         skipped = str(self.settings.get("skip_update_version") or "").strip()
         if not manual and skipped and skipped == latest:
             return

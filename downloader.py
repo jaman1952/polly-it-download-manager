@@ -2838,6 +2838,8 @@ def check_for_app_update(settings: dict | None = None, timeout: int = 12) -> dic
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.github+json",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
     }
 
     api_error = ""

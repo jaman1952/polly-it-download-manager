@@ -1929,6 +1929,56 @@ def _build_updater_command(installer_path: str) -> list[str]:
     return cmd
 
 
+class CheckingUpdatesDialog(tk.Toplevel):
+    """Compact progress dialog displayed while querying GitHub Releases."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        on_cancel: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.on_cancel = on_cancel
+        self.title("Check for Updates")
+        self.resizable(False, False)
+
+        wrap = ttk.Frame(self, padding=16)
+        wrap.pack(fill="both", expand=True)
+
+        ttk.Label(
+            wrap,
+            text=f"Checking for {APP_NAME} updates...",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        self.status_var = tk.StringVar(
+            value=f"Installed: v{APP_VERSION} — Querying GitHub Releases..."
+        )
+        ttk.Label(wrap, textvariable=self.status_var).pack(anchor="w", pady=(4, 10))
+
+        self.progress = ttk.Progressbar(wrap, mode="indeterminate", length=360)
+        self.progress.pack(fill="x", pady=(0, 12))
+        self.progress.start(12)
+
+        btns = ttk.Frame(wrap)
+        btns.pack(fill="x")
+        ttk.Button(btns, text="Cancel", command=self._cancel).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.update_idletasks()
+        center_window(self, parent)
+        bring_to_front(self, center_on_screen=True, keep_topmost=True)
+
+    def _cancel(self) -> None:
+        if self.on_cancel:
+            self.on_cancel()
+        try:
+            self.progress.stop()
+        except Exception:
+            pass
+        self.destroy()
+
+
 class UpdateAvailableDialog(tk.Toplevel):
     """IDM-style automatic update notification and one-click updater dialog."""
 

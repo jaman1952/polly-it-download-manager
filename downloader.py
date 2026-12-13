@@ -611,6 +611,89 @@ def _invalidate_cached_ytdlp_info(url: str) -> None:
             _save_disk_yt_cache_locked()
 
 
+def _detect_installed_cookie_browsers() -> list[str]:
+    """Return local browsers whose cookie DB can be read reliably by yt-dlp on fallback."""
+    browsers: list[str] = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA", "")
+        if appdata and os.path.isdir(os.path.join(appdata, "Mozilla", "Firefox", "Profiles")):
+            browsers.append("firefox")
+    elif sys.platform == "darwin":
+        ff_dir = os.path.expanduser("~/Library/Application Support/Firefox/Profiles")
+        if os.path.isdir(ff_dir):
+            browsers.append("firefox")
+    else:
+        ff_dir = os.path.expanduser("~/.mozilla/firefox")
+        if os.path.isdir(ff_dir):
+            browsers.append("firefox")
+    return browsers
+
+
+def _info_has_video_heights(info: dict | None) -> bool:
+    if not isinstance(info, dict):
+        return False
+    for f in info.get("formats") or []:
+        try:
+            if int(f.get("height") or 0) >= 144 and f.get("url"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _extract_ytdlp_info_with_fallback(
+    url: str,
+    base_opts: dict,
+    download: bool = False,
+    need_video_heights: bool = True,
+    max_seconds: float = 16.0,
+) -> dict:
+    """Run yt-dlp extract_info, falling back to browser cookie stores or android_vr if synced cookies rotated."""
+    import yt_dlp
+
+    deadline = time.monotonic() + max_seconds if max_seconds > 0 else 0.0
+    strategies: list[tuple[str, dict]] = [("primary", dict(base_opts))]
+    if is_video_page_url(url):
+        for br in _detect_installed_cookie_browsers():
+            br_opts = dict(base_opts)
+            br_opts.pop("cookiefile", None)
+            br_opts["cookiesfrombrowser"] = (br,)
+            strategies.append((f"browser:{br}", br_opts))
+        avr_opts = dict(base_opts)
+        avr_opts.pop("cookiefile", None)
+        avr_opts.pop("cookiesfrombrowser", None)
+        ex_args = copy.deepcopy(avr_opts.get("extractor_args") or {})
+        yt_args = dict(ex_args.get("youtube") or {})
+        yt_args["player_client"] = ["android_vr"]
+        ex_args["youtube"] = yt_args
+        avr_opts["extractor_args"] = ex_args
+        strategies.append(("android_vr", avr_opts))
+
+    best_info: dict | None = None
+    last_exc: Exception | None = None
+    for idx, (_name, run_opts) in enumerate(strategies):
+        if idx > 0 and deadline > 0 and time.monotonic() >= deadline:
+            break
+        try:
+            with yt_dlp.YoutubeDL(run_opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+            if isinstance(info, dict):
+                if best_info is None or (not _info_has_video_heights(best_info) and _info_has_video_heights(info)):
+                    best_info = info
+                if not need_video_heights or _info_has_video_heights(info):
+                    return info
+        except Exception as exc:
+            last_exc = exc
+            if idx == 0 and not is_video_page_url(url):
+                raise
+
+    if best_info is not None:
+        return best_info
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No downloadable formats found.")
+
+
 def _prewarm_ytdlp_stream_cache(url: str) -> None:
     """Silently extract & persist signed stream URLs in background after instant browser format load."""
     if not is_video_page_url(url) or _get_cached_ytdlp_info(url) is not None:
@@ -622,18 +705,20 @@ def _prewarm_ytdlp_stream_cache(url: str) -> None:
 
     def worker() -> None:
         try:
-            import yt_dlp
             opts: dict = {
                 "quiet": True,
                 "no_warnings": True,
                 "skip_download": True,
                 "noplaylist": True,
-                "socket_timeout": 8,
+                "socket_timeout": 6,
+                "retries": 1,
+                "extractor_retries": 1,
                 "ignore_no_formats_error": True,
             }
             _apply_ytdlp_runtime_opts(opts)
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
+            info = _extract_ytdlp_info_with_fallback(
+                url, opts, download=False, need_video_heights=True, max_seconds=18.0
+            )
             _store_cached_ytdlp_info(url, info)
         except Exception:
             pass
@@ -1233,20 +1318,21 @@ def get_video_formats(
                 return _VIDEO_FORMAT_CACHE[url][1]
 
     try:
-        import yt_dlp
-
         ydl_opts: dict = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "noplaylist": True,
-            "socket_timeout": 8,
+            "socket_timeout": 5,
+            "retries": 1,
+            "extractor_retries": 1,
             "ignore_no_formats_error": True,
         }
         _apply_ytdlp_runtime_opts(ydl_opts)
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = _extract_ytdlp_info_with_fallback(
+            url, ydl_opts, download=False, need_video_heights=is_yt_or_known, max_seconds=15.0
+        )
         _store_cached_ytdlp_info(url, info)
         title = _sanitize_filename(info.get("title") or clean_page_title or "video")
         duration = float(info.get("duration") or 0)
@@ -1475,17 +1561,19 @@ def probe_url(
     """Probe URL for filename, total_size, range support, ETag, and Last-Modified."""
     if is_video_page_url(url):
         try:
-            import yt_dlp
-
             ydl_opts = {
                 "quiet": True,
                 "no_warnings": True,
                 "skip_download": True,
                 "noplaylist": True,
-                "socket_timeout": 8,
+                "socket_timeout": 5,
+                "retries": 1,
+                "extractor_retries": 1,
             }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
+            _apply_ytdlp_runtime_opts(ydl_opts)
+            info = _extract_ytdlp_info_with_fallback(
+                url, ydl_opts, download=False, need_video_heights=True, max_seconds=14.0
+            )
             title = _sanitize_filename(info.get("title") or "video")
             ext = info.get("ext") or "mp4"
             size = info.get("filesize") or info.get("filesize_approx") or 0
@@ -2166,8 +2254,13 @@ class DownloadTask:
                 return None
 
         def _extract_info_only(opts: dict) -> dict:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info_res = ydl.extract_info(self.item.url, download=False)
+            info_res = _extract_ytdlp_info_with_fallback(
+                self.item.url,
+                opts,
+                download=False,
+                need_video_heights=True,
+                max_seconds=25.0,
+            )
             _store_cached_ytdlp_info(self.item.url, info_res)
             return info_res
 

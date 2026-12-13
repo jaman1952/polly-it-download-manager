@@ -273,16 +273,21 @@
       const finish = (data) => {
         if (done) return;
         done = true;
-        window.removeEventListener("polly-res-yt-data", onRes);
+        window.removeEventListener("message", onRes);
         resolve(data || null);
       };
       const onRes = (ev) => {
-        if (ev?.detail?.reqId !== reqId) return;
-        finish(ev.detail.data);
+        const d = ev?.data;
+        if (!d || typeof d !== "object" || d.__pollyResYtData !== reqId) return;
+        finish(d.data);
       };
-      window.addEventListener("polly-res-yt-data", onRes);
-      setTimeout(() => finish(null), 150);
-      window.dispatchEvent(new CustomEvent("polly-req-yt-data", { detail: { reqId, targetUrl } }));
+      window.addEventListener("message", onRes);
+      setTimeout(() => finish(null), 180);
+      try {
+        window.postMessage({ __pollyReqYtData: reqId, targetUrl }, "*");
+      } catch {
+        finish(null);
+      }
     });
   }
 
@@ -543,7 +548,7 @@
       }
       waiters.forEach((cb) => cb(resp));
     };
-    const timer = setTimeout(() => finish({ ok: false, timeout: true, data: null }), 21000);
+    const timer = setTimeout(() => finish({ ok: false, timeout: true, data: null }), 29000);
     Promise.all([
       readYouTubePageData(targetUrl),
       probeBlobLocal(info.blobUrl)

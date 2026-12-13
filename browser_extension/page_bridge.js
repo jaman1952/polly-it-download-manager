@@ -53,9 +53,11 @@
     }
   }
 
-  window.addEventListener("polly-req-yt-data", (ev) => {
-    const reqId = ev?.detail?.reqId || "";
-    const targetUrl = ev?.detail?.targetUrl || window.location.href;
+  window.addEventListener("message", (ev) => {
+    const d = ev && ev.data;
+    if (!d || typeof d !== "object" || !d.__pollyReqYtData) return;
+    const reqId = d.__pollyReqYtData;
+    const targetUrl = d.targetUrl || window.location.href;
     const expectedId = extractVideoId(targetUrl);
     let data = null;
 
@@ -103,6 +105,8 @@
       }
     } catch {}
 
-    window.dispatchEvent(new CustomEvent("polly-res-yt-data", { detail: { reqId, data } }));
+    try {
+      window.postMessage({ __pollyResYtData: reqId, data }, "*");
+    } catch {}
   });
 })();

@@ -1396,7 +1396,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return false;
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 20000);
+    const timer = setTimeout(() => ctrl.abort(), 28000);
     (async () => {
       try {
         const cookiesTxt = await exportNetscapeCookies([msg.url, msg.pageUrl || ""]);

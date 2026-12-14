@@ -1093,6 +1093,10 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
   }
 
   handledDownloadIds.add(downloadItem.id);
+  recordRecentlySent(url);
+  if (downloadItem.url && downloadItem.url !== url) {
+    recordRecentlySent(downloadItem.url);
+  }
 
   // Immediately pause Chrome download at 0ms so Polly IT wins race against IDM/other downloaders
   try {
@@ -1124,6 +1128,7 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
   }
 
   // App is offline: release suggest & resume Chrome download so user never loses the file
+  recentlySentUrls.delete(url);
   handledDownloadIds.delete(downloadItem.id);
   if (suggestCb) { try { suggestCb(); } catch {} }
   try {
@@ -1333,15 +1338,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "POLLY_SEND_URL") {
     const targetUrl = msg.payload?.url || "";
-    if (msg.fromLinkClick && targetUrl) {
-      recordRecentlySent(targetUrl);
+    const fmtSpec = msg.payload?.format_spec || "";
+    const dedupeKey = fmtSpec ? `${targetUrl}|${fmtSpec}` : targetUrl;
+    if (targetUrl && (wasRecentlySent(dedupeKey) || (msg.fromLinkClick && wasRecentlySent(targetUrl)))) {
+      sendResponse({ ok: true, deduped: true });
+      return false;
+    }
+    if (targetUrl) {
+      recordRecentlySent(dedupeKey);
+      if (msg.fromLinkClick) recordRecentlySent(targetUrl);
     }
     sendToPollyIT(msg.payload)
       .then((ok) => {
+        if (!ok && targetUrl) {
+          recentlySentUrls.delete(dedupeKey);
+          if (msg.fromLinkClick) recentlySentUrls.delete(targetUrl);
+        }
         memBridgeOnline = ok || memBridgeOnline;
         sendResponse({ ok });
       })
       .catch(() => {
+        if (targetUrl) {
+          recentlySentUrls.delete(dedupeKey);
+          if (msg.fromLinkClick) recentlySentUrls.delete(targetUrl);
+        }
         memBridgeOnline = false;
         sendResponse({ ok: false });
       });

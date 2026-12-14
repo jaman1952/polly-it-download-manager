@@ -187,6 +187,8 @@ class PollyITDownloadManager(tk.Tk):
         self._update_dialog: UpdateAvailableDialog | None = None
         self._checking_dialog: CheckingUpdatesDialog | None = None
         self._checking_cancelled = False
+        self._active_add_dialogs: dict[tuple[str, str], AddUrlDialog] = {}
+        self._recent_bridge_adds: dict[tuple[str, str], float] = {}
 
         self.tray = SystemTrayIcon(
             tooltip=f"{APP_NAME} {APP_VERSION}",
@@ -1362,7 +1364,21 @@ class PollyITDownloadManager(tk.Tk):
         initial_format_spec: str = "",
         from_browser: bool = False,
     ) -> None:
-        AddUrlDialog(
+        dlg_key = (initial_url.strip(), str(initial_format_spec or ""))
+        if from_browser and dlg_key[0]:
+            existing = self._active_add_dialogs.get(dlg_key)
+            if existing is not None:
+                try:
+                    if existing.winfo_exists():
+                        existing.deiconify()
+                        existing.lift()
+                        existing.focus_force()
+                        return
+                except Exception:
+                    pass
+                self._active_add_dialogs.pop(dlg_key, None)
+
+        dlg = AddUrlDialog(
             self,
             default_dir=self.settings["download_dir"],
             default_conns=int(self.settings["max_connections"]),
@@ -1374,6 +1390,17 @@ class PollyITDownloadManager(tk.Tk):
             from_browser=from_browser,
             on_submit=lambda d: self._create_and_maybe_start_item(d, from_browser=from_browser),
         )
+        if from_browser and dlg_key[0]:
+            self._active_add_dialogs[dlg_key] = dlg
+            dlg.bind(
+                "<Destroy>",
+                lambda _e, k=dlg_key, w=dlg: (
+                    self._active_add_dialogs.pop(k, None)
+                    if self._active_add_dialogs.get(k) is w
+                    else None
+                ),
+                add="+",
+            )
 
     def action_resume(self) -> None:
         show_pw = bool(self.settings.get("show_progress_window", True))
@@ -1893,6 +1920,26 @@ class PollyITDownloadManager(tk.Tk):
         fname = (payload.get("filename") or "").strip() or extract_filename_from_headers_or_url({}, url)
         referer = str(payload.get("referrer") or payload.get("referer") or "").strip()
         fmt_spec = str(payload.get("format_spec") or "")
+
+        dedupe_key = (url, fmt_spec)
+        now_mono = time.monotonic()
+        # Drop duplicate bridge interceptions for the exact same download arriving back-to-back
+        last_ts = self._recent_bridge_adds.get(dedupe_key)
+        if last_ts is not None and (now_mono - last_ts) < 3.5:
+            existing = self._active_add_dialogs.get(dedupe_key)
+            if existing is not None:
+                try:
+                    if existing.winfo_exists():
+                        existing.deiconify()
+                        existing.lift()
+                        existing.focus_force()
+                except Exception:
+                    pass
+            return
+        self._recent_bridge_adds[dedupe_key] = now_mono
+        for k, ts in list(self._recent_bridge_adds.items()):
+            if now_mono - ts > 30.0:
+                self._recent_bridge_adds.pop(k, None)
 
         if self.settings.get("show_start_dialog", True) and not payload.get("silent", False):
             self.action_add_url(

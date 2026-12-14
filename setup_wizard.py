@@ -14,7 +14,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Polly IT Download Manager"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 EXE_NAME = "PollyITDownloadManager.exe"
 FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm"
 EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob"

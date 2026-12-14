@@ -43,6 +43,8 @@ a = Analysis(
         ('browser_extension', 'browser_extension'),
         ('browser_extension_firefox', 'browser_extension_firefox'),
         ('app_icon.ico', '.'),
+        ('app_icon.png', '.'),
+        ('pollyit_logo.png', '.'),
     ] + ejs_datas,
     hiddenimports=['yt_dlp_ejs'] + ejs_hidden,
     hookspath=[],

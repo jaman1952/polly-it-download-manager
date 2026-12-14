@@ -15,15 +15,15 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Polly IT Download Manager Setup")]
 [assembly: AssemblyProduct("Polly IT Download Manager")]
 [assembly: AssemblyCompany("Polly IT")]
-[assembly: AssemblyVersion("2.1.3.0")]
-[assembly: AssemblyFileVersion("2.1.3.0")]
+[assembly: AssemblyVersion("2.1.4.0")]
+[assembly: AssemblyFileVersion("2.1.4.0")]
 
 namespace PollyITSetup
 {
     static class Program
     {
         public const string APP_NAME = "Polly IT Download Manager";
-        public const string APP_VERSION = "2.1.3";
+        public const string APP_VERSION = "2.1.4";
         public const string EXE_NAME = "PollyITDownloadManager.exe";
         public const string FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm";
         public const string EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob";
@@ -187,9 +187,25 @@ namespace PollyITSetup
                 ForeColor = Color.White,
                 BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 16f, FontStyle.Bold),
-                Location = new Point(18, 22),
+                Location = new Point(54, 20),
                 AutoSize = true
             };
+            if (Icon != null)
+            {
+                try
+                {
+                    var pbLogo = new PictureBox
+                    {
+                        Image = Icon.ToBitmap(),
+                        SizeMode = PictureBoxSizeMode.Zoom,
+                        BackColor = Color.Transparent,
+                        Location = new Point(16, 22),
+                        Size = new Size(34, 34)
+                    };
+                    sidebar.Controls.Add(pbLogo);
+                }
+                catch { }
+            }
             sidebar.Controls.Add(lblBrand);
 
             var lblSub = new Label
@@ -198,7 +214,7 @@ namespace PollyITSetup
                 ForeColor = Color.FromArgb(167, 243, 208),
                 BackColor = Color.Transparent,
                 Font = new Font("Segoe UI", 9.5f),
-                Location = new Point(20, 52),
+                Location = new Point(18, 58),
                 AutoSize = true
             };
             sidebar.Controls.Add(lblSub);

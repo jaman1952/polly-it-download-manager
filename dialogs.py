@@ -1379,17 +1379,65 @@ class PropertiesDialog(tk.Toplevel):
 
 
 def show_about_dialog(parent: tk.Misc) -> None:
-    messagebox.showinfo(
-        f"About {APP_NAME}",
-        f"{APP_NAME} v{APP_VERSION}\n\n"
-        "A fast, multi-threaded IDM-style download manager built for Polly IT.\n"
-        "Supports up to 32-thread segmented downloads, pause/resume, multi-queues,\n"
-        "Scheduler, Site Grabber, Batch Download, Speed Limiter, System Tray,\n"
-        "Browser Integration (Chrome/Edge/Brave/Opera), and video quality grabbing.\n\n"
-        "Build by Jaman\n"
-        "Contact: jaman.online247@gmail.com",
-        parent=parent,
-    )
+    from app_config import BASE_DIR, RESOURCE_DIR
+
+    dlg = tk.Toplevel(parent)
+    dlg.title(f"About {APP_NAME}")
+    dlg.resizable(False, False)
+    try:
+        dlg.transient(parent)
+        dlg.grab_set()
+    except Exception:
+        pass
+
+    wrap = ttk.Frame(dlg, padding=(18, 14, 18, 14))
+    wrap.pack(fill="both", expand=True)
+
+    logo_img = None
+    for base in (Path(RESOURCE_DIR), Path(BASE_DIR), Path(__file__).resolve().parent):
+        cand = base / "pollyit_logo.png"
+        if cand.is_file():
+            try:
+                from PIL import Image, ImageTk
+
+                im = Image.open(cand).convert("RGBA")
+                w = 290
+                h = max(1, round(im.height * (w / im.width)))
+                logo_img = ImageTk.PhotoImage(im.resize((w, h), Image.Resampling.LANCZOS))
+                break
+            except Exception:
+                pass
+
+    if logo_img is not None:
+        dlg._logo_img = logo_img  # type: ignore[attr-defined]
+        ttk.Label(wrap, image=logo_img).pack(pady=(0, 8))
+        ttk.Separator(wrap, orient="horizontal").pack(fill="x", pady=(0, 10))
+
+    ttk.Label(
+        wrap,
+        text=f"{APP_NAME} v{APP_VERSION}",
+        font=("Segoe UI", 11, "bold"),
+    ).pack(anchor="w")
+
+    ttk.Label(
+        wrap,
+        text=(
+            "A fast, multi-threaded IDM-style download manager built for Polly IT.\n"
+            "Supports up to 32-thread segmented downloads, pause/resume, multi-queues,\n"
+            "Scheduler, Site Grabber, Batch Download, Speed Limiter, System Tray,\n"
+            "Browser Integration (Chrome/Edge/Brave/Firefox), and video quality grabbing.\n\n"
+            "Build by Jaman\n"
+            "Contact: jaman.online247@gmail.com"
+        ),
+        justify="left",
+        padding=(0, 6, 0, 12),
+    ).pack(anchor="w")
+
+    ttk.Button(wrap, text="OK", width=11, command=dlg.destroy).pack(anchor="e")
+    dlg.bind("<Return>", lambda _e: dlg.destroy())
+    dlg.bind("<Escape>", lambda _e: dlg.destroy())
+    center_window(dlg, parent)
+    bring_to_front(dlg)
 
 
 class BatchDownloadDialog(tk.Toplevel):

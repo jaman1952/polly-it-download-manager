@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from PIL import Image, ImageDraw, ImageTk
+
+from app_config import BASE_DIR, RESOURCE_DIR
 
 
 class IconStore:
@@ -39,6 +42,15 @@ class IconStore:
         self._build_small_icons()
 
     def _build_app_icon(self) -> None:
+        for base in (Path(RESOURCE_DIR), Path(BASE_DIR), Path(__file__).resolve().parent):
+            cand = base / "app_icon.png"
+            if cand.is_file():
+                try:
+                    loaded = Image.open(cand).convert("RGBA")
+                    self.app_icon = ImageTk.PhotoImage(self._downsample(loaded, 32))
+                    return
+                except Exception:
+                    pass
         img, d = self._new_canvas(64)
         d.ellipse([4, 4, 60, 60], fill="#159957", outline="#0E6B3D", width=4)
         d.ellipse([12, 8, 52, 32], fill="#22C55E")

@@ -48,6 +48,7 @@ from dialogs_settings import (  # noqa: F401 - re-exported for convenience
 )
 from downloader import (
     _is_generic_media_stem,
+    discard_prefetched_probe,
     download_app_update_installer,
     is_video_page_url,
     probe_url,
@@ -344,9 +345,18 @@ class AddUrlDialog(tk.Toplevel):
             "format_spec": self._format_spec,
             "start_now": start_now,
         }
+        self._submitted = True
         if self.on_submit:
             self.on_submit(data)
         self.destroy()
+
+    def destroy(self) -> None:
+        if not getattr(self, "_submitted", False):
+            try:
+                discard_prefetched_probe(self.url_var.get().strip(), self.ref_var.get().strip())
+            except Exception:
+                pass
+        super().destroy()
 
 
 def _format_size_3(num_bytes: int | float | None) -> str:

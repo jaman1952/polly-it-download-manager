@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
@@ -226,6 +227,8 @@ def extract_filename_from_headers_or_url(headers: dict, url: str) -> str:
     media_ext = _MEDIA_MIME_TO_EXT.get(ctype.split(";")[0].strip().lower(), "")
 
     name_cand = _parse_content_disposition(cd)
+    if name_cand:
+        name_cand = re.sub(r"^[a-zA-Z0-9._-]+'[a-zA-Z0-9_-]*'", "", name_cand)
     if not name_cand:
         q_cand, _ = _extract_query_filename(url)
         if q_cand:
@@ -238,10 +241,17 @@ def extract_filename_from_headers_or_url(headers: dict, url: str) -> str:
             name_cand = path_name
 
     clean = _sanitize_filename(name_cand) if name_cand else ("video" + media_ext if media_ext else "downloaded_file")
-    if media_ext:
+    doc_ext = media_ext or _ext_from_mime(ctype)
+    _SAFE_MIME_EXTS = {
+        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+        ".csv", ".rtf", ".odt", ".ods", ".odp", ".epub",
+        ".zip", ".rar", ".7z", ".gz", ".tar", ".xz",
+        ".exe", ".msi", ".apk", ".png", ".jpg", ".webp", ".svg",
+    }
+    if media_ext or doc_ext in _SAFE_MIME_EXTS:
         stem, cur_ext = os.path.splitext(clean)
-        if not cur_ext or cur_ext.lower() in (".php", ".asp", ".aspx", ".jsp", ".bin"):
-            clean = f"{stem or 'video'}{media_ext}"
+        if not cur_ext or cur_ext.lower() in (".php", ".asp", ".aspx", ".jsp", ".bin", ".cgi", ".do", ".action"):
+            clean = f"{stem or 'downloaded_file'}{doc_ext}"
     return clean
 
 
@@ -446,18 +456,34 @@ def save_browser_cookies_netscape(netscape_text: str) -> str | None:
             return None
 
 
+_COOKIE_JAR_LOCK = threading.Lock()
+_COOKIE_JAR_CACHE: tuple[str, int, int, list] | None = None
+
+
 def _load_browser_cookies_into_session(sess: requests.Session) -> None:
     """Attach synced browser cookies to a requests.Session when available."""
+    global _COOKIE_JAR_CACHE
     cookiefile = get_browser_cookiefile()
     if not cookiefile:
         return
     try:
+        import copy
         import http.cookiejar
 
-        jar = http.cookiejar.MozillaCookieJar(cookiefile)
-        jar.load(ignore_discard=True, ignore_expires=True)
-        for c in jar:
-            sess.cookies.set_cookie(c)
+        st = os.stat(cookiefile)
+        sig = (cookiefile, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+        cookies_list = None
+        with _COOKIE_JAR_LOCK:
+            if _COOKIE_JAR_CACHE and _COOKIE_JAR_CACHE[:3] == sig:
+                cookies_list = _COOKIE_JAR_CACHE[3]
+        if cookies_list is None:
+            jar = http.cookiejar.MozillaCookieJar(cookiefile)
+            jar.load(ignore_discard=True, ignore_expires=True)
+            cookies_list = list(jar)
+            with _COOKIE_JAR_LOCK:
+                _COOKIE_JAR_CACHE = (*sig, cookies_list)
+        for c in cookies_list:
+            sess.cookies.set_cookie(copy.copy(c))
     except Exception:
         pass
 
@@ -1688,6 +1714,226 @@ def hangup_dialup(settings: dict) -> None:
         pass
 
 
+_NO_HEAD_LOCK = threading.Lock()
+_NO_HEAD_HOSTS: set[str] = set()
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_META_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_PREFETCH_STREAMS: dict[tuple[str, str], "_PrefetchedStream"] = {}
+_PREFETCH_MAX_BYTES = 16 * 1024 * 1024
+_PROBE_META_TTL = 60.0
+_PREFETCH_TTL = 120.0
+
+
+def _url_host(url: str) -> str:
+    try:
+        return urllib.parse.urlparse(url).netloc.lower().split(":")[0]
+    except Exception:
+        return ""
+
+
+def _should_skip_head(url: str) -> bool:
+    host = _url_host(url)
+    if host.endswith(".googleusercontent.com") or host in ("docs.google.com", "drive.google.com"):
+        return True
+    with _NO_HEAD_LOCK:
+        if host in _NO_HEAD_HOSTS:
+            return True
+    try:
+        p = urllib.parse.urlparse(url)
+        pq = (p.path + "?" + p.query).lower()
+        if "/pdf/" in pq or "exportformat=pdf" in pq or "format=pdf" in pq:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_dynamic_single_get_url(url: str) -> bool:
+    host = _url_host(url)
+    if host.endswith(".googleusercontent.com"):
+        return True
+    if host in ("docs.google.com", "drive.google.com"):
+        try:
+            p = urllib.parse.urlparse(url)
+            pq = (p.path + "?" + p.query).lower()
+            if "/export" in pq or "/pdf/" in pq or "exportformat=" in pq or "format=" in pq:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _mark_no_head_host(url: str) -> None:
+    host = _url_host(url)
+    if not host:
+        return
+    with _NO_HEAD_LOCK:
+        if len(_NO_HEAD_HOSTS) >= 256:
+            _NO_HEAD_HOSTS.clear()
+        _NO_HEAD_HOSTS.add(host)
+
+
+class _PrefetchedStream:
+    """Drains a single-GET non-range response into a temp file so AddUrlDialog + Start Download use 1 request."""
+
+    def __init__(
+        self,
+        url: str,
+        referer: str,
+        meta: dict,
+        resp: requests.Response,
+        sess: requests.Session,
+        temp_dir: Path,
+    ) -> None:
+        self.url = url
+        self.referer = referer or ""
+        self.meta = dict(meta)
+        self.created_at = time.monotonic()
+        self.done_event = threading.Event()
+        self.abort_event = threading.Event()
+        self.written = 0
+        self.ok = False
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        self.temp_path = temp_dir / f"prefetch_{uuid.uuid4().hex[:12]}.part"
+        self.temp_path.touch()
+        self._thread = threading.Thread(target=self._drain, args=(resp, sess), daemon=True)
+        self._thread.start()
+
+    def _drain(self, resp: requests.Response, sess: requests.Session) -> None:
+        try:
+            with open(self.temp_path, "wb", buffering=262144) as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if self.abort_event.is_set():
+                        self.ok = False
+                        return
+                    if not chunk:
+                        continue
+                    if self.written + len(chunk) > _PREFETCH_MAX_BYTES:
+                        self.ok = False
+                        return
+                    fh.write(chunk)
+                    self.written += len(chunk)
+            if not self.abort_event.is_set():
+                self.ok = True
+        except Exception:
+            self.ok = False
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            try:
+                sess.close()
+            except Exception:
+                pass
+            if not self.ok:
+                self.cleanup()
+            self.done_event.set()
+
+    def abort(self) -> None:
+        self.abort_event.set()
+        self.cleanup()
+
+    def cleanup(self) -> None:
+        try:
+            self.temp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _purge_expired_caches_locked(now: float) -> None:
+    for k, (ts, _) in list(_PROBE_META_CACHE.items()):
+        if now - ts > _PROBE_META_TTL:
+            _PROBE_META_CACHE.pop(k, None)
+    for k, st in list(_PREFETCH_STREAMS.items()):
+        if now - st.created_at > _PREFETCH_TTL:
+            _PREFETCH_STREAMS.pop(k, None)
+            st.abort()
+
+
+def _cache_probe_meta(url: str, referer: str, meta: dict) -> None:
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        _purge_expired_caches_locked(now)
+        _PROBE_META_CACHE[(url, referer or "")] = (now, dict(meta))
+
+
+def _get_cached_probe_meta(url: str, referer: str = "") -> dict | None:
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        _purge_expired_caches_locked(now)
+        entry = _PROBE_META_CACHE.get((url, referer or ""))
+        if not entry and referer:
+            entry = _PROBE_META_CACHE.get((url, ""))
+        if entry:
+            return dict(entry[1])
+    return None
+
+
+def _should_prefetch_resp(resp: requests.Response, meta: dict) -> bool:
+    if getattr(resp, "status_code", 0) != 200:
+        return False
+    if meta.get("is_video"):
+        return False
+    accept_ranges = (resp.headers.get("Accept-Ranges") or "").strip().lower()
+    if accept_ranges == "bytes":
+        return False
+    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype in ("text/html", "application/xhtml+xml"):
+        return False
+    clen = int(meta.get("total_size") or 0)
+    return 0 <= clen <= _PREFETCH_MAX_BYTES
+
+
+def _start_prefetched_stream(
+    url: str,
+    referer: str,
+    meta: dict,
+    resp: requests.Response,
+    sess: requests.Session,
+    settings: dict | None,
+) -> None:
+    now = time.monotonic()
+    key = (url, referer or "")
+    stream = _PrefetchedStream(url, referer or "", meta, resp, sess, get_temp_dir(settings or {}))
+    with _PROBE_CACHE_LOCK:
+        _purge_expired_caches_locked(now)
+        old = _PREFETCH_STREAMS.pop(key, None)
+        if old is not None:
+            old.abort()
+        while len(_PREFETCH_STREAMS) >= 8:
+            oldest_k = min(_PREFETCH_STREAMS, key=lambda k: _PREFETCH_STREAMS[k].created_at)
+            oldest = _PREFETCH_STREAMS.pop(oldest_k, None)
+            if oldest is not None:
+                oldest.abort()
+        _PREFETCH_STREAMS[key] = stream
+
+
+def _pop_prefetched_stream(url: str, referer: str = "") -> _PrefetchedStream | None:
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        _purge_expired_caches_locked(now)
+        st = _PREFETCH_STREAMS.pop((url, referer or ""), None)
+        if st is None and referer:
+            st = _PREFETCH_STREAMS.pop((url, ""), None)
+        return st
+
+
+def discard_prefetched_probe(url: str, referer: str = "") -> None:
+    """Abort and clean up any prefetched stream if the user cancels AddUrlDialog."""
+    if not url:
+        return
+    with _PROBE_CACHE_LOCK:
+        st = _PREFETCH_STREAMS.pop((url, referer or ""), None)
+        if st is not None:
+            st.abort()
+        if not referer:
+            for k in [k for k in _PREFETCH_STREAMS if k[0] == url]:
+                old = _PREFETCH_STREAMS.pop(k, None)
+                if old is not None:
+                    old.abort()
+
+
 def probe_url(
     url: str,
     timeout: int = 12,
@@ -1771,28 +2017,60 @@ def probe_url(
         }
 
     try:
-        resp = sess.head(
-            url, headers=headers, allow_redirects=True, timeout=timeout, proxies=proxies, auth=resolved_auth
+        if _is_dynamic_single_get_url(url):
+            r_dyn = sess.get(
+                url, headers=headers, stream=True, allow_redirects=True, timeout=timeout, proxies=proxies, auth=resolved_auth
+            )
+            if r_dyn.status_code in (200, 206):
+                res = _result_from_resp(r_dyn)
+                _cache_probe_meta(url, referer, res)
+                if _should_prefetch_resp(r_dyn, res):
+                    _start_prefetched_stream(url, referer, res, r_dyn, sess, settings)
+                else:
+                    r_dyn.close()
+                return res
+            r_dyn.close()
+
+        need_get_probe = _should_skip_head(url)
+        if not need_get_probe:
+            resp = sess.head(
+                url, headers=headers, allow_redirects=True, timeout=timeout, proxies=proxies, auth=resolved_auth
+            )
+            if resp.status_code >= 400:
+                _mark_no_head_host(url)
+            need_get_probe = (
+                resp.status_code in (403, 405, 501)
+                or ("Content-Length" not in resp.headers and "Content-Type" not in resp.headers)
+                or resp.status_code >= 400
+            )
+            if not need_get_probe:
+                res = _result_from_resp(resp)
+                _cache_probe_meta(url, referer, res)
+                return res
+
+        range_hdrs = {**headers, "Range": "bytes=0-0"}
+        r2 = sess.get(
+            url,
+            headers=range_hdrs,
+            stream=True,
+            allow_redirects=True,
+            timeout=timeout,
+            proxies=proxies,
+            auth=resolved_auth,
         )
-        if resp.status_code in (403, 405, 501) or (
-            "Content-Length" not in resp.headers and "Content-Type" not in resp.headers
-        ) or resp.status_code >= 400:
-            range_hdrs = {**headers, "Range": "bytes=0-0"}
-            with sess.get(
-                url,
-                headers=range_hdrs,
-                stream=True,
-                allow_redirects=True,
-                timeout=timeout,
-                proxies=proxies,
-                auth=resolved_auth,
-            ) as r2:
-                if r2.status_code in (200, 206):
-                    return _result_from_resp(r2)
-            with sess.get(
-                url,
-                headers=headers,
-                stream=True,
+        if r2.status_code in (200, 206):
+            res = _result_from_resp(r2)
+            _cache_probe_meta(url, referer, res)
+            if _should_prefetch_resp(r2, res):
+                _start_prefetched_stream(url, referer, res, r2, sess, settings)
+            else:
+                r2.close()
+            return res
+        r2.close()
+        with sess.get(
+            url,
+            headers=headers,
+            stream=True,
                 allow_redirects=True,
                 timeout=timeout,
                 proxies=proxies,
@@ -2501,12 +2779,120 @@ class DownloadTask:
             headers["Connection"] = "close"
         return headers
 
+    def _apply_cached_probe_to_item(self) -> bool:
+        """Apply recently probed metadata so _run_http avoids redundant probe roundtrips."""
+        meta = _get_cached_probe_meta(self.item.url, self.item.referer)
+        if not meta:
+            return False
+        if meta.get("total_size") and self.item.total_size <= 0:
+            self.item.total_size = int(meta["total_size"])
+        self.item.supports_range = bool(meta.get("supports_range", self.item.supports_range))
+        if meta.get("etag") and not self.item.etag:
+            self.item.etag = str(meta["etag"])
+        if meta.get("last_modified") and not self.item.last_modified:
+            self.item.last_modified = str(meta["last_modified"])
+        probed_name = str(meta.get("filename") or "").strip()
+        cur_stem, cur_ext = os.path.splitext(self.item.filename or "")
+        if probed_name and (
+            not self.item.filename
+            or not cur_ext
+            or _is_generic_media_stem(cur_stem)
+            or cur_stem.lower() in ("export", "print", "pdf", "view")
+        ):
+            self.item.filename = probed_name
+            self.item.category = categorize_filename(probed_name, self.get_settings())
+        self.storage.update_download(self.item)
+        self.on_update(self.item)
+        return True
+
+    def _consume_prefetched_stream(self, stream: _PrefetchedStream, settings: dict) -> bool:
+        """Consume a single-GET prefetched non-range stream directly into destination file."""
+        meta = stream.meta or {}
+        if meta.get("total_size") and self.item.total_size <= 0:
+            self.item.total_size = int(meta["total_size"])
+        self.item.supports_range = bool(meta.get("supports_range", False))
+        if meta.get("etag") and not self.item.etag:
+            self.item.etag = str(meta["etag"])
+        if meta.get("last_modified") and not self.item.last_modified:
+            self.item.last_modified = str(meta["last_modified"])
+
+        probed_name = str(meta.get("filename") or "").strip()
+        cur_stem, cur_ext = os.path.splitext(self.item.filename or "")
+        if probed_name and (
+            not self.item.filename
+            or not cur_ext
+            or _is_generic_media_stem(cur_stem)
+            or cur_stem.lower() in ("export", "print", "pdf", "view")
+        ):
+            self.item.filename = probed_name
+            self.item.category = categorize_filename(probed_name, settings)
+
+        temp_dir = get_temp_dir(settings)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        part_path = temp_dir / f"dl_{self.item.id or 'tmp'}_single.part"
+        offset = 0
+        try:
+            with open(part_path, "wb", buffering=1024 * 1024) as out_f, open(stream.temp_path, "rb") as in_f:
+                while True:
+                    if self._stop_event.is_set():
+                        stream.abort()
+                        part_path.unlink(missing_ok=True)
+                        with self._lock:
+                            self.item.downloaded_size = 0
+                        return True
+                    avail = stream.written
+                    if avail > offset:
+                        in_f.seek(offset)
+                        chunk = in_f.read(min(262144, avail - offset))
+                        if chunk:
+                            out_f.write(chunk)
+                            offset += len(chunk)
+                            self._record_bytes(len(chunk))
+                            continue
+                    if stream.done_event.is_set():
+                        avail = stream.written
+                        if avail > offset:
+                            in_f.seek(offset)
+                            chunk = in_f.read(avail - offset)
+                            if chunk:
+                                out_f.write(chunk)
+                                offset += len(chunk)
+                                self._record_bytes(len(chunk))
+                        break
+                    stream.done_event.wait(0.03)
+            if not stream.ok or offset <= 0:
+                part_path.unlink(missing_ok=True)
+                with self._lock:
+                    self.item.downloaded_size = 0
+                return False
+            os.makedirs(self.item.save_dir, exist_ok=True)
+            dest = unique_filepath(self.item.save_dir, self.item.filename)
+            self.item.filename = os.path.basename(dest)
+            shutil.move(str(part_path), dest)
+            self.item.total_size = max(int(self.item.total_size or 0), offset)
+            self.item.downloaded_size = offset
+            self.item.status = "Complete"
+            self.storage.update_download(self.item)
+            self.on_update(self.item)
+            return True
+        except Exception:
+            part_path.unlink(missing_ok=True)
+            with self._lock:
+                self.item.downloaded_size = 0
+            return False
+        finally:
+            stream.cleanup()
+
     def _run_http(self) -> None:
         settings = self.get_settings()
         headers = self._build_request_headers(settings)
         auth = resolve_site_auth(self.item.url, settings, self.item.auth_user, self.item.auth_pass)
 
-        if self.item.total_size <= 0:
+        if self.item.downloaded_size == 0:
+            prefetched = _pop_prefetched_stream(self.item.url, self.item.referer)
+            if prefetched is not None and self._consume_prefetched_stream(prefetched, settings):
+                return
+        if self.item.total_size <= 0 and not self._apply_cached_probe_to_item() and self.item.supports_range:
             info = probe_url(
                 self.item.url,
                 timeout=int(settings.get("connection_timeout") or 15),
@@ -2532,6 +2918,10 @@ class DownloadTask:
                     self.item.filename += ext_m
                     self.item.category = categorize_filename(self.item.filename, settings)
 
+        if self.item.downloaded_size == 0:
+            prefetched_after = _pop_prefetched_stream(self.item.url, self.item.referer)
+            if prefetched_after is not None and self._consume_prefetched_stream(prefetched_after, settings):
+                return
         num_conns = resolve_max_connections(self.item.url, self.item.connections, settings)
         if not self.item.supports_range or self.item.total_size <= 256 * 1024:
             num_conns = 1

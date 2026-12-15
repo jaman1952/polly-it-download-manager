@@ -388,16 +388,18 @@ async function exportNetscapeCookies(targetUrlOrList) {
         }
       } catch {}
     };
+    const tasks = [];
     for (const targetUrl of urlList) {
-      await collect({ url: targetUrl });
+      tasks.push(collect({ url: targetUrl }));
       if (/youtube\.com|youtu\.be|google\.|googleusercontent\.com|googleapis\.com/i.test(targetUrl)) {
-        await collect({ domain: "google.com" });
-        await collect({ domain: "googleusercontent.com" });
+        tasks.push(collect({ domain: "google.com" }));
+        tasks.push(collect({ domain: "googleusercontent.com" }));
         if (/youtube\.com|youtu\.be/i.test(targetUrl)) {
-          await collect({ domain: "youtube.com" });
+          tasks.push(collect({ domain: "youtube.com" }));
         }
       }
     }
+    await Promise.all(tasks);
     const lines = ["# Netscape HTTP Cookie File"];
     for (const c of seen.values()) {
       const dom = c.domain.startsWith(".") ? c.domain : (c.hostOnly ? c.domain : `.${c.domain}`);
@@ -489,7 +491,7 @@ async function sendToPollyIT(payload) {
       if (Date.now() - lastTs > 15000) {
         const ck = await Promise.race([
           exportNetscapeCookies([payload.url, payload.referrer || ""]),
-          new Promise((r) => setTimeout(() => r(""), 180))
+          new Promise((r) => setTimeout(() => r(""), 800))
         ]);
         if (ck) {
           payload = Object.assign({}, payload, { cookies_txt: ck });
@@ -1153,7 +1155,8 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
     return;
   }
 
-  // Safety fallback only if Chrome doesn't fire onDeterminingFilename within 400ms
+  // Safety fallback only if Chrome doesn't fire onDeterminingFilename within 2500ms (http/https) or 400ms
+  const _fallbackDelayMs = /^https?:/i.test(downloadItem.url || "") ? 2500 : 400;
   setTimeout(() => {
     if (!handledDownloadIds.has(downloadItem.id)) {
       chrome.downloads.search({ id: downloadItem.id }, (items) => {
@@ -1163,7 +1166,7 @@ chrome.downloads.onCreated.addListener((downloadItem) => {
         }
       });
     }
-  }, 400);
+  }, _fallbackDelayMs);
 });
 
 if (chrome.downloads.onDeterminingFilename) {

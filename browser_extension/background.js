@@ -69,6 +69,12 @@ function ensureContextMenus() {
           title: "Download All Links on Page with Polly IT",
           contexts: ["page"]
         });
+        chrome.contextMenus.create({
+          id: "polly-export-gsheet-pdf",
+          title: "Download Current Google Sheet as PDF (Polly IT)",
+          contexts: ["page", "frame"],
+          documentUrlPatterns: ["https://docs.google.com/spreadsheets/*"]
+        });
       } catch {}
     });
   } catch {}
@@ -882,6 +888,140 @@ async function sendBlobToPollyIT(url, downloadItem, explicitName = "") {
   return resp.ok;
 }
 
+const sheetsRespCache = new Map();
+
+function isGoogleSheetsPdfUrl(url) {
+  return /^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url || "")
+    || /^https:\/\/docs\.google\.com\/spreadsheets\/d\/[^/]+\/(?:export|pdf)\b/i.test(url || "");
+}
+
+function buildGoogleSheetPdfExportUrl(tabUrl) {
+  try {
+    const u = new URL(tabUrl);
+    if (u.hostname !== "docs.google.com") return null;
+    const m = u.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (!m) return null;
+    const sheetId = m[1];
+    let gid = "";
+    if (u.hash) {
+      const hm = u.hash.match(/gid=([0-9]+)/);
+      if (hm) gid = hm[1];
+    }
+    if (!gid) {
+      gid = u.searchParams.get("gid") || "";
+    }
+    const exportUrl = new URL(`https://docs.google.com/spreadsheets/d/${sheetId}/export`);
+    exportUrl.searchParams.set("format", "pdf");
+    if (gid) exportUrl.searchParams.set("gid", gid);
+    return { exportUrl: exportUrl.toString(), sheetId, gid };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "") {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const r = await fetch(url, {
+      credentials: "include",
+      redirect: "follow",
+      signal: controller.signal
+    });
+    if (!r.ok) return false;
+    const ctype = (r.headers.get("content-type") || "").toLowerCase();
+    const cd = r.headers.get("content-disposition") || "";
+    const cdName = parseContentDisposition(cd);
+    const ab = await r.arrayBuffer();
+    const bytes = new Uint8Array(ab);
+    if (!bytes.length || bytes.length > 32 * 1024 * 1024) return false;
+    const magicMime = detectMimeFromBytes(bytes);
+    if (magicMime !== "application/pdf" && !ctype.includes("pdf")) return false;
+    const cached = sheetsRespCache.get(url);
+    const fname = cdName || cached?.cdFilename || fallbackFilename || "sheet.pdf";
+    const bridgeResp = await fetch(`${BRIDGE_URL}/api/blob_download`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(fname),
+        "X-Mime": "application/pdf",
+        "X-Referrer": encodeURIComponent(referrer || "https://docs.google.com/"),
+        "X-Source-Url": encodeURIComponent(url)
+      },
+      body: bytes
+    });
+    if (bridgeResp.ok) {
+      memBridgeOnline = true;
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function exportCurrentGoogleSheetPdf(tabUrl) {
+  const parsed = buildGoogleSheetPdfExportUrl(tabUrl);
+  if (!parsed) return false;
+  const ok = await fetchAndStagePdfToPollyIT(parsed.exportUrl, tabUrl, "sheet.pdf");
+  if (ok) return true;
+  return sendToPollyIT({ url: parsed.exportUrl, referrer: tabUrl, start_now: true });
+}
+
+try {
+  if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
+    chrome.webRequest.onHeadersReceived.addListener(
+      (details) => {
+        if (!details || !details.url || details.method !== "GET") return;
+        const hdrs = details.responseHeaders || [];
+        let cd = "";
+        let ctype = "";
+        let clen = 0;
+        for (const h of hdrs) {
+          const n = (h.name || "").toLowerCase();
+          if (n === "content-disposition") cd = h.value || "";
+          else if (n === "content-type") ctype = (h.value || "").toLowerCase();
+          else if (n === "content-length") clen = parseInt(h.value || "0", 10) || 0;
+        }
+        const cdFilename = parseContentDisposition(cd);
+        const now = Date.now();
+        sheetsRespCache.set(details.url, { cdFilename, ctype, clen, ts: now });
+        if (sheetsRespCache.size > 40) {
+          for (const [k, v] of sheetsRespCache.entries()) {
+            if (now - v.ts > 120000) sheetsRespCache.delete(k);
+          }
+        }
+        // On Chrome/Edge MV3, also capture inline Print -> Next PDFs from Google Sheets
+        if (
+          chrome.downloads.onDeterminingFilename &&
+          memSoftwareInstalled &&
+          memAutoIntercept &&
+          memBridgeOnline &&
+          Date.now() >= preventInterceptUntil &&
+          (cachedConfig || {}).first_priority_capture !== false &&
+          (details.type === "main_frame" || details.type === "sub_frame") &&
+          ctype.includes("application/pdf") &&
+          !/attachment/i.test(cd)
+        ) {
+          setTimeout(() => {
+            if (wasRecentlySent(details.url)) return;
+            recordRecentlySent(details.url);
+            fetchAndStagePdfToPollyIT(
+              details.url,
+              details.initiator || details.documentUrl || "https://docs.google.com/",
+              cdFilename || "sheet.pdf"
+            ).catch(() => {});
+          }, 300);
+        }
+      },
+      { urls: ["https://*.googleusercontent.com/pdf/*", "https://docs.google.com/spreadsheets/*/export*"] },
+      ["responseHeaders"]
+    );
+  }
+} catch {}
+
 function detectMimeFromBytes(u) {
   if (!u || u.length < 4) return "";
   if (u[0] === 0x25 && u[1] === 0x50 && u[2] === 0x44 && u[3] === 0x46) return "application/pdf";
@@ -1108,12 +1248,19 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
   } catch {}
 
   try {
-    const ok = await sendToPollyIT({
-      url,
-      filename: downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "",
-      referrer: downloadItem.referrer || "",
-      start_now: true
-    });
+    const sheetFallbackName = (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") || (sheetsRespCache.get(url)?.cdFilename || "");
+    let ok = false;
+    if (isGoogleSheetsPdfUrl(url)) {
+      ok = await fetchAndStagePdfToPollyIT(url, downloadItem.referrer || "https://docs.google.com/", sheetFallbackName);
+    }
+    if (!ok) {
+      ok = await sendToPollyIT({
+        url,
+        filename: sheetFallbackName,
+        referrer: downloadItem.referrer || "",
+        start_now: true
+      });
+    }
     if (ok) {
       memBridgeOnline = true;
       recordRecentlySent(url);
@@ -1242,6 +1389,10 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         await sendToPollyIT({ url: targetUrl, referrer: info.pageUrl || "", start_now: true });
       } catch {}
     }
+  } else if (info.menuItemId === "polly-export-gsheet-pdf") {
+    try {
+      await exportCurrentGoogleSheetPdf(info.pageUrl || tab?.url || "");
+    } catch {}
   } else if (info.menuItemId === "polly-download-all" && tab?.id) {
     try {
       const results = await chrome.scripting.executeScript({
@@ -1263,6 +1414,12 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.type === "POLLY_EXPORT_SHEET_PDF") {
+    exportCurrentGoogleSheetPdf(msg.tabUrl || _sender?.tab?.url || "")
+      .then((ok) => sendResponse({ ok }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
   if (msg.type === "POLLY_CACHE_BLOB") {
     cacheBlobEntry(msg);
     sendResponse({ ok: true });

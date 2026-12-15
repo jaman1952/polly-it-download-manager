@@ -109,3 +109,19 @@ document.getElementById("showAppBtn").addEventListener("click", () => {
     .then(() => { msgEl.textContent = "Brought Polly IT window to front."; })
     .catch(() => { msgEl.textContent = "App is offline. Launch it from Desktop."; });
 });
+
+const sheetPdfBtn = document.getElementById("sheetPdfBtn");
+if (sheetPdfBtn && chrome.tabs && chrome.tabs.query) {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const tab = tabs && tabs[0];
+    if (tab && /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(tab.url || "")) {
+      sheetPdfBtn.style.display = "block";
+      sheetPdfBtn.addEventListener("click", () => {
+        msgEl.textContent = "Exporting current sheet as PDF...";
+        chrome.runtime.sendMessage({ type: "POLLY_EXPORT_SHEET_PDF", tabUrl: tab.url }, (resp) => {
+          msgEl.textContent = resp?.ok ? "Sheet PDF sent to Polly IT!" : "Failed to export sheet PDF.";
+        });
+      });
+    }
+  });
+}

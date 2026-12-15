@@ -1035,12 +1035,26 @@ async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "", t
   }
 }
 
+async function prepareGoogleSheetHandoff(url, referrer, fallbackFilename = "", tabUrlHint = "", tabIdHint = -1) {
+  let targetUrl = url;
+  let fname = fallbackFilename || "";
+  let effReferrer = referrer || "https://docs.google.com/";
+  if (/^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url)) {
+    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint);
+    const parsedSheet = buildGoogleSheetPdfExportUrl(effTabUrl);
+    if (parsedSheet && parsedSheet.gid && looksLikeWorkbookPdfName(fname)) {
+      targetUrl = parsedSheet.exportUrl;
+      fname = "export.pdf";
+      effReferrer = effTabUrl || effReferrer;
+    }
+  }
+  return { url: targetUrl, filename: fname, referrer: effReferrer };
+}
+
 async function exportCurrentGoogleSheetPdf(tabUrl) {
   const parsed = buildGoogleSheetPdfExportUrl(tabUrl);
   if (!parsed) return false;
-  const ok = await fetchAndStagePdfToPollyIT(parsed.exportUrl, tabUrl, "sheet.pdf");
-  if (ok) return true;
-  return sendToPollyIT({ url: parsed.exportUrl, referrer: tabUrl, start_now: true });
+  return sendToPollyIT({ url: parsed.exportUrl, filename: "export.pdf", referrer: tabUrl, start_now: true });
 }
 
 try {
@@ -1081,13 +1095,15 @@ try {
           setTimeout(() => {
             if (wasRecentlySent(details.url)) return;
             recordRecentlySent(details.url);
-            fetchAndStagePdfToPollyIT(
+            prepareGoogleSheetHandoff(
               details.url,
               details.initiator || details.documentUrl || "https://docs.google.com/",
               cdFilename || "sheet.pdf",
               "",
               typeof details.tabId === "number" ? details.tabId : -1
-            ).catch(() => {});
+            ).then((handoff) => {
+              sendToPollyIT({ ...handoff, start_now: true }).catch(() => {});
+            }).catch(() => {});
           }, 300);
         }
       },
@@ -1324,24 +1340,23 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
 
   try {
     const sheetFallbackName = (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") || (sheetsRespCache.get(url)?.cdFilename || "");
-    let ok = false;
+    let handoff = {
+      url,
+      filename: sheetFallbackName,
+      referrer: downloadItem.referrer || "",
+      start_now: true
+    };
     if (isGoogleSheetsPdfUrl(url)) {
-      ok = await fetchAndStagePdfToPollyIT(
+      const sheetHandoff = await prepareGoogleSheetHandoff(
         url,
         downloadItem.referrer || "https://docs.google.com/",
         sheetFallbackName,
         "",
         typeof downloadItem.tabId === "number" ? downloadItem.tabId : -1
       );
+      handoff = { ...sheetHandoff, start_now: true };
     }
-    if (!ok) {
-      ok = await sendToPollyIT({
-        url,
-        filename: sheetFallbackName,
-        referrer: downloadItem.referrer || "",
-        start_now: true
-      });
-    }
+    const ok = await sendToPollyIT(handoff);
     if (ok) {
       memBridgeOnline = true;
       recordRecentlySent(url);

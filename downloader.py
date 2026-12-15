@@ -119,6 +119,7 @@ _GENERIC_MEDIA_STEMS = {
     "chunklist",
     "file",
     "download",
+    "export",
     "watch",
     "play",
     "embed",

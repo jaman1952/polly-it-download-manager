@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from app_config import APP_NAME, APP_VERSION, BRIDGE_HOST, BRIDGE_PORT, DATA_DIR, TEMP_DIR
-from downloader import get_video_formats, save_browser_cookies_netscape
+from downloader import _prewarm_ytdlp_stream_cache, get_video_formats, is_video_page_url, save_browser_cookies_netscape
 
 _MIME_EXT_MAP = {
     "application/pdf": ".pdf",
@@ -258,6 +258,9 @@ class BrowserBridgeServer:
                         return
                     if data.get("cookies_txt"):
                         save_browser_cookies_netscape(str(data["cookies_txt"]))
+                    fmt_spec = str(data.get("format_spec") or "")
+                    if is_video_page_url(url) and not fmt_spec.startswith(("__DIRECT__", "__STAGE__")):
+                        _prewarm_ytdlp_stream_cache(url)
                     outer.on_add_url(data)
                     self._send_json(200, {"status": "queued", "url": url})
                 elif self.path == "/api/add_batch":

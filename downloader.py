@@ -376,17 +376,20 @@ def ensure_ffmpeg(status_cb: Callable[[str], None] | None = None) -> str | None:
 
 
 def find_js_runtime() -> tuple[str, str] | None:
-    """Locate a JavaScript runtime supported by yt-dlp EJS (QuickJS-NG / Deno / Node)."""
+    """Locate a JavaScript runtime supported by yt-dlp EJS, preferring fast JIT runtimes first."""
+    for rt_name, exe in (("deno", "deno"), ("node", "node"), ("bun", "bun")):
+        found = shutil.which(exe)
+        if found:
+            return (rt_name, found)
     qjs_names = ("qjs.exe", "qjs") if sys.platform == "win32" else ("qjs",)
     for root in (BASE_DIR, RESOURCE_DIR):
         for name in qjs_names:
             for candidate in (root / "bin" / name, root / name):
                 if candidate.is_file():
                     return ("quickjs", str(candidate))
-    for rt_name, exe in (("deno", "deno"), ("quickjs", "qjs"), ("node", "node")):
-        found = shutil.which(exe)
-        if found:
-            return (rt_name, found)
+    found_qjs = shutil.which("qjs")
+    if found_qjs:
+        return ("quickjs", found_qjs)
     return None
 
 
@@ -426,9 +429,18 @@ def save_browser_cookies_netscape(netscape_text: str) -> str | None:
             items = list(merged.values())[-4000:]
             out_text = "# Netscape HTTP Cookie File\n" + "\n".join(items) + "\n"
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp = BROWSER_COOKIES_FILE.with_suffix(".tmp")
-            tmp.write_text(out_text, encoding="utf-8")
-            os.replace(tmp, BROWSER_COOKIES_FILE)
+            old_text = ""
+            if BROWSER_COOKIES_FILE.is_file():
+                try:
+                    old_text = BROWSER_COOKIES_FILE.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    old_text = ""
+            if old_text != out_text:
+                tmp = BROWSER_COOKIES_FILE.with_suffix(".tmp")
+                tmp.write_text(out_text, encoding="utf-8")
+                os.replace(tmp, BROWSER_COOKIES_FILE)
+                global _YT_BAD_COOKIEFILE_MTIME
+                _YT_BAD_COOKIEFILE_MTIME = 0.0
             return str(BROWSER_COOKIES_FILE)
         except Exception:
             return None
@@ -486,6 +498,36 @@ _YTDLP_INFO_TTL = 1200.0
 YT_STREAM_CACHE_FILE = DATA_DIR / "yt_stream_cache.json"
 _YT_CACHE_DISK_LOADED = False
 _PREWARM_INFLIGHT: set[str] = set()
+_YTDLP_RESOLVE_EVENTS: dict[str, threading.Event] = {}
+_YT_BAD_COOKIEFILE_MTIME: float = 0.0
+_YT_LAST_GOOD_STRATEGY: str = ""
+
+
+def _canonical_video_cache_key(url: str) -> str:
+    """Normalize YouTube watch/shorts/live URLs (ignoring &t=, &pp=, etc.) to a shared cache key."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        p = urllib.parse.urlparse(raw)
+        host = (p.hostname or "").lower()
+        if "youtube.com" in host or "youtube-nocookie.com" in host or host == "youtu.be":
+            vid = ""
+            if host == "youtu.be":
+                vid = p.path.lstrip("/").split("/")[0]
+            else:
+                qs = urllib.parse.parse_qs(p.query)
+                if qs.get("v"):
+                    vid = qs["v"][0]
+                else:
+                    m = re.search(r"/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})", p.path)
+                    if m:
+                        vid = m.group(1)
+            if vid:
+                return f"yt:{vid}"
+    except Exception:
+        pass
+    return raw
 
 
 def _extract_min_expiry(formats: list[dict]) -> float:
@@ -581,33 +623,45 @@ def _save_disk_yt_cache_locked() -> None:
 def _store_cached_ytdlp_info(url: str, info: dict | None) -> None:
     if not info or not info.get("formats"):
         return
+    ckey = _canonical_video_cache_key(url)
     exp = _extract_min_expiry(info.get("formats") or [])
     with _YTDLP_INFO_LOCK:
         _load_disk_yt_cache_locked()
-        _YTDLP_INFO_CACHE[url] = (time.monotonic(), copy.deepcopy(info), exp)  # type: ignore[assignment]
+        _YTDLP_INFO_CACHE[ckey] = (time.monotonic(), copy.deepcopy(info), exp)  # type: ignore[assignment]
         _save_disk_yt_cache_locked()
 
 
 def _get_cached_ytdlp_info(url: str) -> dict | None:
+    ckey = _canonical_video_cache_key(url)
+    raw = (url or "").strip()
     with _YTDLP_INFO_LOCK:
         _load_disk_yt_cache_locked()
-        entry = _YTDLP_INFO_CACHE.get(url)
+        key_found = ckey if ckey in _YTDLP_INFO_CACHE else (raw if raw in _YTDLP_INFO_CACHE else "")
+        if not key_found:
+            return None
+        entry = _YTDLP_INFO_CACHE.get(key_found)
         if not entry:
             return None
         ts, info = entry[0], entry[1]
         exp = float(entry[2]) if len(entry) > 2 else (time.time() + 14400.0)
         if time.time() >= exp - 120 or time.monotonic() - ts > 14400.0:
-            _YTDLP_INFO_CACHE.pop(url, None)
+            _YTDLP_INFO_CACHE.pop(key_found, None)
             _save_disk_yt_cache_locked()
             return None
         return copy.deepcopy(info)
 
 
 def _invalidate_cached_ytdlp_info(url: str) -> None:
+    ckey = _canonical_video_cache_key(url)
+    raw = (url or "").strip()
     with _YTDLP_INFO_LOCK:
         _load_disk_yt_cache_locked()
-        if url in _YTDLP_INFO_CACHE:
-            _YTDLP_INFO_CACHE.pop(url, None)
+        changed = False
+        for k in (ckey, raw):
+            if k and k in _YTDLP_INFO_CACHE:
+                _YTDLP_INFO_CACHE.pop(k, None)
+                changed = True
+        if changed:
             _save_disk_yt_cache_locked()
 
 
@@ -648,17 +702,21 @@ def _extract_ytdlp_info_with_fallback(
     need_video_heights: bool = True,
     max_seconds: float = 16.0,
 ) -> dict:
-    """Run yt-dlp extract_info, falling back to browser cookie stores or android_vr if synced cookies rotated."""
+    """Run yt-dlp extract_info, skipping known-stale cookiefile and falling back cleanly."""
     import yt_dlp
+    global _YT_BAD_COOKIEFILE_MTIME, _YT_LAST_GOOD_STRATEGY
 
     deadline = time.monotonic() + max_seconds if max_seconds > 0 else 0.0
-    strategies: list[tuple[str, dict]] = [("primary", dict(base_opts))]
+    cookiefile_strategy = ("primary", dict(base_opts))
+    browser_strategies: list[tuple[str, dict]] = []
+    avr_strategy: list[tuple[str, dict]] = []
+
     if is_video_page_url(url):
         for br in _detect_installed_cookie_browsers():
             br_opts = dict(base_opts)
             br_opts.pop("cookiefile", None)
             br_opts["cookiesfrombrowser"] = (br,)
-            strategies.append((f"browser:{br}", br_opts))
+            browser_strategies.append((f"browser:{br}", br_opts))
         avr_opts = dict(base_opts)
         avr_opts.pop("cookiefile", None)
         avr_opts.pop("cookiesfrombrowser", None)
@@ -667,11 +725,30 @@ def _extract_ytdlp_info_with_fallback(
         yt_args["player_client"] = ["android_vr"]
         ex_args["youtube"] = yt_args
         avr_opts["extractor_args"] = ex_args
-        strategies.append(("android_vr", avr_opts))
+        avr_strategy.append(("android_vr", avr_opts))
+
+    cur_cookie_mtime = 0.0
+    if base_opts.get("cookiefile"):
+        try:
+            cur_cookie_mtime = os.path.getmtime(str(base_opts["cookiefile"]))
+        except OSError:
+            cur_cookie_mtime = 0.0
+
+    skip_stale_cookiefile = (
+        is_video_page_url(url)
+        and cur_cookie_mtime > 0.0
+        and abs(cur_cookie_mtime - _YT_BAD_COOKIEFILE_MTIME) < 0.001
+        and bool(browser_strategies)
+    )
+    if skip_stale_cookiefile:
+        strategies = browser_strategies + [cookiefile_strategy] + avr_strategy
+    else:
+        strategies = [cookiefile_strategy] + browser_strategies + avr_strategy
 
     best_info: dict | None = None
     last_exc: Exception | None = None
-    for idx, (_name, run_opts) in enumerate(strategies):
+    primary_failed_bot = False
+    for idx, (strat_name, run_opts) in enumerate(strategies):
         if idx > 0 and deadline > 0 and time.monotonic() >= deadline:
             break
         try:
@@ -681,9 +758,15 @@ def _extract_ytdlp_info_with_fallback(
                 if best_info is None or (not _info_has_video_heights(best_info) and _info_has_video_heights(info)):
                     best_info = info
                 if not need_video_heights or _info_has_video_heights(info):
+                    if strat_name.startswith("browser:") and primary_failed_bot and cur_cookie_mtime > 0.0:
+                        _YT_BAD_COOKIEFILE_MTIME = cur_cookie_mtime
+                        _YT_LAST_GOOD_STRATEGY = strat_name
                     return info
         except Exception as exc:
             last_exc = exc
+            msg_l = str(exc).lower()
+            if strat_name == "primary" and ("not a bot" in msg_l or "cookies are no longer valid" in msg_l or "sign in" in msg_l):
+                primary_failed_bot = True
             if idx == 0 and not is_video_page_url(url):
                 raise
 
@@ -694,14 +777,68 @@ def _extract_ytdlp_info_with_fallback(
     raise RuntimeError("No downloadable formats found.")
 
 
+def _resolve_and_cache_ytdlp_info(
+    url: str,
+    base_opts: dict,
+    need_video_heights: bool = True,
+    max_seconds: float = 20.0,
+) -> dict:
+    """Coalesce concurrent yt-dlp lookups for the same video ID and populate the shared cache."""
+    cached = _get_cached_ytdlp_info(url)
+    if cached is not None and (not need_video_heights or _info_has_video_heights(cached)):
+        return cached
+
+    ckey = _canonical_video_cache_key(url)
+    wait_ev: threading.Event | None = None
+    is_owner = False
+    with _YTDLP_INFO_LOCK:
+        if ckey in _YTDLP_INFO_CACHE:
+            entry = _YTDLP_INFO_CACHE[ckey]
+            exp = float(entry[2]) if len(entry) > 2 else (time.time() + 14400.0)
+            if time.time() < exp - 120 and time.monotonic() - entry[0] <= 14400.0:
+                if not need_video_heights or _info_has_video_heights(entry[1]):
+                    return copy.deepcopy(entry[1])
+        if ckey in _YTDLP_RESOLVE_EVENTS:
+            wait_ev = _YTDLP_RESOLVE_EVENTS[ckey]
+        else:
+            wait_ev = threading.Event()
+            _YTDLP_RESOLVE_EVENTS[ckey] = wait_ev
+            is_owner = True
+
+    if not is_owner and wait_ev is not None:
+        wait_ev.wait(timeout=max_seconds)
+        resolved = _get_cached_ytdlp_info(url)
+        if resolved is not None and (not need_video_heights or _info_has_video_heights(resolved)):
+            return resolved
+        # In-flight worker didn't satisfy need_video_heights or failed; acquire ownership below
+        return _extract_ytdlp_info_with_fallback(
+            url, base_opts, download=False, need_video_heights=need_video_heights, max_seconds=max_seconds
+        )
+
+    try:
+        info = _extract_ytdlp_info_with_fallback(
+            url, base_opts, download=False, need_video_heights=need_video_heights, max_seconds=max_seconds
+        )
+        if isinstance(info, dict) and info.get("formats"):
+            _store_cached_ytdlp_info(url, info)
+        return info
+    finally:
+        if is_owner:
+            with _YTDLP_INFO_LOCK:
+                ev = _YTDLP_RESOLVE_EVENTS.pop(ckey, None)
+                if ev is not None:
+                    ev.set()
+
+
 def _prewarm_ytdlp_stream_cache(url: str) -> None:
     """Silently extract & persist signed stream URLs in background after instant browser format load."""
     if not is_video_page_url(url) or _get_cached_ytdlp_info(url) is not None:
         return
+    ckey = _canonical_video_cache_key(url)
     with _YTDLP_INFO_LOCK:
-        if url in _PREWARM_INFLIGHT:
+        if ckey in _PREWARM_INFLIGHT or ckey in _YTDLP_RESOLVE_EVENTS:
             return
-        _PREWARM_INFLIGHT.add(url)
+        _PREWARM_INFLIGHT.add(ckey)
 
     def worker() -> None:
         try:
@@ -710,21 +847,20 @@ def _prewarm_ytdlp_stream_cache(url: str) -> None:
                 "no_warnings": True,
                 "skip_download": True,
                 "noplaylist": True,
-                "socket_timeout": 6,
+                "socket_timeout": 5,
                 "retries": 1,
                 "extractor_retries": 1,
                 "ignore_no_formats_error": True,
             }
             _apply_ytdlp_runtime_opts(opts)
-            info = _extract_ytdlp_info_with_fallback(
-                url, opts, download=False, need_video_heights=True, max_seconds=18.0
+            _resolve_and_cache_ytdlp_info(
+                url, opts, need_video_heights=True, max_seconds=20.0
             )
-            _store_cached_ytdlp_info(url, info)
         except Exception:
             pass
         finally:
             with _YTDLP_INFO_LOCK:
-                _PREWARM_INFLIGHT.discard(url)
+                _PREWARM_INFLIGHT.discard(ckey)
 
     threading.Thread(target=worker, daemon=True).start()
 
@@ -1194,10 +1330,12 @@ def get_video_formats(
     is_yt_or_known = is_video_page_url(url)
     clean_page_title = _sanitize_filename(page_title) if page_title and page_title.strip() else ""
 
+    fmt_cache_key = _canonical_video_cache_key(url) if is_yt_or_known else url
+
     if not force_refresh and not has_browser_data and is_yt_or_known:
         with _VIDEO_FORMAT_LOCK:
-            if url in _VIDEO_FORMAT_CACHE:
-                ts, cached = _VIDEO_FORMAT_CACHE[url]
+            if fmt_cache_key in _VIDEO_FORMAT_CACHE:
+                ts, cached = _VIDEO_FORMAT_CACHE[fmt_cache_key]
                 if now - ts < _VIDEO_CACHE_TTL and len(cached.get("options") or []) > 3:
                     return cached
 
@@ -1293,29 +1431,29 @@ def get_video_formats(
         )
         if any(o.get("height", 0) >= 144 for o in browser_result["options"]):
             with _VIDEO_FORMAT_LOCK:
-                _VIDEO_FORMAT_CACHE[url] = (time.monotonic(), browser_result)
+                _VIDEO_FORMAT_CACHE[fmt_cache_key] = (time.monotonic(), browser_result)
             _prewarm_ytdlp_stream_cache(url)
             return browser_result
 
     wait_event: threading.Event | None = None
     is_owner = False
     with _VIDEO_FORMAT_LOCK:
-        if not force_refresh and url in _VIDEO_FORMAT_CACHE:
-            ts, cached = _VIDEO_FORMAT_CACHE[url]
+        if not force_refresh and fmt_cache_key in _VIDEO_FORMAT_CACHE:
+            ts, cached = _VIDEO_FORMAT_CACHE[fmt_cache_key]
             if now - ts < _VIDEO_CACHE_TTL and len(cached.get("options") or []) > 3:
                 return cached
-        if url in _VIDEO_FORMAT_INFLIGHT:
-            wait_event = _VIDEO_FORMAT_INFLIGHT[url]
+        if fmt_cache_key in _VIDEO_FORMAT_INFLIGHT:
+            wait_event = _VIDEO_FORMAT_INFLIGHT[fmt_cache_key]
         else:
             wait_event = threading.Event()
-            _VIDEO_FORMAT_INFLIGHT[url] = wait_event
+            _VIDEO_FORMAT_INFLIGHT[fmt_cache_key] = wait_event
             is_owner = True
 
     if not is_owner and wait_event is not None:
         wait_event.wait(timeout=15.0)
         with _VIDEO_FORMAT_LOCK:
-            if url in _VIDEO_FORMAT_CACHE:
-                return _VIDEO_FORMAT_CACHE[url][1]
+            if fmt_cache_key in _VIDEO_FORMAT_CACHE:
+                return _VIDEO_FORMAT_CACHE[fmt_cache_key][1]
 
     try:
         ydl_opts: dict = {
@@ -1330,10 +1468,9 @@ def get_video_formats(
         }
         _apply_ytdlp_runtime_opts(ydl_opts)
 
-        info = _extract_ytdlp_info_with_fallback(
-            url, ydl_opts, download=False, need_video_heights=is_yt_or_known, max_seconds=15.0
+        info = _resolve_and_cache_ytdlp_info(
+            url, ydl_opts, need_video_heights=is_yt_or_known, max_seconds=15.0
         )
-        _store_cached_ytdlp_info(url, info)
         title = _sanitize_filename(info.get("title") or clean_page_title or "video")
         duration = float(info.get("duration") or 0)
         formats = info.get("formats") or []
@@ -1350,7 +1487,7 @@ def get_video_formats(
             return {"title": clean_page_title or title, "options": fallback_sniffed}
         if has_real_heights:
             with _VIDEO_FORMAT_LOCK:
-                _VIDEO_FORMAT_CACHE[url] = (time.monotonic(), result)
+                _VIDEO_FORMAT_CACHE[fmt_cache_key] = (time.monotonic(), result)
         return result
     except Exception:
         if browser_result:
@@ -1372,7 +1509,7 @@ def get_video_formats(
     finally:
         if is_owner:
             with _VIDEO_FORMAT_LOCK:
-                ev = _VIDEO_FORMAT_INFLIGHT.pop(url, None)
+                ev = _VIDEO_FORMAT_INFLIGHT.pop(fmt_cache_key, None)
                 if ev:
                     ev.set()
 
@@ -1571,8 +1708,8 @@ def probe_url(
                 "extractor_retries": 1,
             }
             _apply_ytdlp_runtime_opts(ydl_opts)
-            info = _extract_ytdlp_info_with_fallback(
-                url, ydl_opts, download=False, need_video_heights=True, max_seconds=14.0
+            info = _resolve_and_cache_ytdlp_info(
+                url, ydl_opts, need_video_heights=True, max_seconds=16.0
             )
             title = _sanitize_filename(info.get("title") or "video")
             ext = info.get("ext") or "mp4"
@@ -2254,15 +2391,12 @@ class DownloadTask:
                 return None
 
         def _extract_info_only(opts: dict) -> dict:
-            info_res = _extract_ytdlp_info_with_fallback(
+            return _resolve_and_cache_ytdlp_info(
                 self.item.url,
                 opts,
-                download=False,
                 need_video_heights=True,
                 max_seconds=25.0,
             )
-            _store_cached_ytdlp_info(self.item.url, info_res)
-            return info_res
 
         def _extract_and_dl(opts: dict) -> None:
             run_opts = dict(opts)

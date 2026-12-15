@@ -15,15 +15,15 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Polly IT Download Manager Setup")]
 [assembly: AssemblyProduct("Polly IT Download Manager")]
 [assembly: AssemblyCompany("Polly IT")]
-[assembly: AssemblyVersion("2.1.8.0")]
-[assembly: AssemblyFileVersion("2.1.8.0")]
+[assembly: AssemblyVersion("2.1.9.0")]
+[assembly: AssemblyFileVersion("2.1.9.0")]
 
 namespace PollyITSetup
 {
     static class Program
     {
         public const string APP_NAME = "Polly IT Download Manager";
-        public const string APP_VERSION = "2.1.8";
+        public const string APP_VERSION = "2.1.9";
         public const string EXE_NAME = "PollyITDownloadManager.exe";
         public const string FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm";
         public const string EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob";

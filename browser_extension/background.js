@@ -919,26 +919,101 @@ function buildGoogleSheetPdfExportUrl(tabUrl) {
   }
 }
 
-async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "") {
+function looksLikeWorkbookPdfName(fname) {
+  const s = String(fname || "").trim();
+  if (!s) return true;
+  if (/\.(xlsx?|xls|ods|csv)\.pdf$/i.test(s)) return true;
+  return !/ - .+\.pdf$/i.test(s);
+}
+
+async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1) {
+  try {
+    if (typeof tabIdHint === "number" && tabIdHint >= 0 && chrome.tabs && chrome.tabs.get) {
+      const t = await new Promise((resolve) => {
+        chrome.tabs.get(tabIdHint, (tab) => {
+          if (chrome.runtime.lastError) resolve(null);
+          else resolve(tab || null);
+        });
+      });
+      if (t && /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(t.url || "")) {
+        return t.url;
+      }
+    }
+    if (chrome.tabs && chrome.tabs.query) {
+      const tabs = await new Promise((resolve) => {
+        chrome.tabs.query({ active: true, currentWindow: true }, (list) => {
+          if (chrome.runtime.lastError) resolve([]);
+          else resolve(list || []);
+        });
+      });
+      for (const t of tabs) {
+        if (t && /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(t.url || "")) {
+          return t.url;
+        }
+      }
+      const anyTabs = await new Promise((resolve) => {
+        chrome.tabs.query({ active: true, url: "https://docs.google.com/spreadsheets/d/*" }, (list) => {
+          if (chrome.runtime.lastError) resolve([]);
+          else resolve(list || []);
+        });
+      });
+      if (anyTabs.length && anyTabs[0].url) {
+        return anyTabs[0].url;
+      }
+    }
+  } catch {}
+  return "";
+}
+
+async function fetchSinglePdfPayload(targetUrl) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const r = await fetch(url, {
+    const r = await fetch(targetUrl, {
       credentials: "include",
       redirect: "follow",
       signal: controller.signal
     });
-    if (!r.ok) return false;
+    if (!r.ok) return null;
     const ctype = (r.headers.get("content-type") || "").toLowerCase();
     const cd = r.headers.get("content-disposition") || "";
     const cdName = parseContentDisposition(cd);
     const ab = await r.arrayBuffer();
     const bytes = new Uint8Array(ab);
-    if (!bytes.length || bytes.length > 32 * 1024 * 1024) return false;
+    if (!bytes.length || bytes.length > 32 * 1024 * 1024) return null;
     const magicMime = detectMimeFromBytes(bytes);
-    if (magicMime !== "application/pdf" && !ctype.includes("pdf")) return false;
-    const cached = sheetsRespCache.get(url);
-    const fname = cdName || cached?.cdFilename || fallbackFilename || "sheet.pdf";
+    if (magicMime !== "application/pdf" && !ctype.includes("pdf")) return null;
+    return { cdName, bytes };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "", tabUrlHint = "", tabIdHint = -1) {
+  let res = await fetchSinglePdfPayload(url);
+  const cached = sheetsRespCache.get(url);
+  let fname = (res && res.cdName) || cached?.cdFilename || fallbackFilename || "sheet.pdf";
+  let sourceUrl = url;
+
+  // If Google's /pdf/ token returned the whole workbook (e.g. BCNB-BILLING.xlsx.pdf) while a specific
+  // sheet tab (#gid=...) is active, re-export that exact active sheet tab so filename + data match IDM.
+  if (/^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url)) {
+    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint);
+    const parsedSheet = buildGoogleSheetPdfExportUrl(effTabUrl);
+    if (parsedSheet && parsedSheet.gid && (!res || looksLikeWorkbookPdfName(fname))) {
+      const sheetRes = await fetchSinglePdfPayload(parsedSheet.exportUrl);
+      if (sheetRes && sheetRes.bytes && sheetRes.bytes.length) {
+        res = sheetRes;
+        fname = sheetRes.cdName || fname;
+        sourceUrl = parsedSheet.exportUrl;
+      }
+    }
+  }
+
+  if (!res || !res.bytes || !res.bytes.length) return false;
+  try {
     const bridgeResp = await fetch(`${BRIDGE_URL}/api/blob_download`, {
       method: "POST",
       headers: {
@@ -946,9 +1021,9 @@ async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "") {
         "X-Filename": encodeURIComponent(fname),
         "X-Mime": "application/pdf",
         "X-Referrer": encodeURIComponent(referrer || "https://docs.google.com/"),
-        "X-Source-Url": encodeURIComponent(url)
+        "X-Source-Url": encodeURIComponent(sourceUrl)
       },
-      body: bytes
+      body: res.bytes
     });
     if (bridgeResp.ok) {
       memBridgeOnline = true;
@@ -957,8 +1032,6 @@ async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "") {
     return false;
   } catch {
     return false;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -1011,7 +1084,9 @@ try {
             fetchAndStagePdfToPollyIT(
               details.url,
               details.initiator || details.documentUrl || "https://docs.google.com/",
-              cdFilename || "sheet.pdf"
+              cdFilename || "sheet.pdf",
+              "",
+              typeof details.tabId === "number" ? details.tabId : -1
             ).catch(() => {});
           }, 300);
         }
@@ -1251,7 +1326,13 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
     const sheetFallbackName = (downloadItem.filename ? downloadItem.filename.split(/[\\/]/).pop() : "") || (sheetsRespCache.get(url)?.cdFilename || "");
     let ok = false;
     if (isGoogleSheetsPdfUrl(url)) {
-      ok = await fetchAndStagePdfToPollyIT(url, downloadItem.referrer || "https://docs.google.com/", sheetFallbackName);
+      ok = await fetchAndStagePdfToPollyIT(
+        url,
+        downloadItem.referrer || "https://docs.google.com/",
+        sheetFallbackName,
+        "",
+        typeof downloadItem.tabId === "number" ? downloadItem.tabId : -1
+      );
     }
     if (!ok) {
       ok = await sendToPollyIT({

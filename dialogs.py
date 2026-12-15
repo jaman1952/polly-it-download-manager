@@ -964,7 +964,7 @@ class ProgressWindow(tk.Toplevel):
 
 
 class DownloadCompleteDialog(tk.Toplevel):
-    """IDM 'Download complete' popup dialog with Open, Open With, Open Folder, and Don't show again."""
+    """IDM-style compact 'Download complete' popup with single-line Address/Path fields."""
 
     def __init__(
         self,
@@ -982,31 +982,48 @@ class DownloadCompleteDialog(tk.Toplevel):
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
 
-        ttk.Label(frame, text="Download complete!", font=("Segoe UI", 11, "bold"), foreground="#15803D").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        header = ttk.Frame(frame)
+        header.pack(fill="x", pady=(0, 10))
+        self._icon_photo = _build_file_properties_icon(item.filename)
+        if self._icon_photo is not None:
+            ttk.Label(header, image=self._icon_photo).pack(side="left", padx=(0, 12))
+        hdr_text = ttk.Frame(header)
+        hdr_text.pack(side="left", fill="x", expand=True)
+        ttk.Label(hdr_text, text="Download complete", font=("Segoe UI", 10, "bold"), foreground="#15803D").pack(
+            anchor="w"
         )
-
-        rows = [
-            ("File Name:", item.filename),
-            ("Address:", item.url),
-            ("Size:", format_size(item.total_size)),
-            ("Saved as:", item.full_path),
-        ]
-        for idx, (k, v) in enumerate(rows, start=1):
-            ttk.Label(frame, text=k, font=("Segoe UI", 9, "bold")).grid(row=idx, column=0, sticky="nw", pady=2)
-            ttk.Label(frame, text=v, wraplength=400).grid(row=idx, column=1, sticky="w", padx=(10, 0), pady=2)
-
-        self.dont_show_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(frame, text="Don't show this dialog again", variable=self.dont_show_var).grid(
-            row=5, column=0, columnspan=2, sticky="w", pady=(10, 8)
+        size_bytes = int(item.downloaded_size or item.total_size or 0)
+        if size_bytes <= 0 and item.full_path and os.path.exists(item.full_path):
+            try:
+                size_bytes = int(os.path.getsize(item.full_path))
+            except OSError:
+                size_bytes = 0
+        size_line = (
+            f"Downloaded {format_size(size_bytes)} ({size_bytes:,} Bytes)"
+            if size_bytes > 0
+            else "Downloaded Unknown size"
         )
+        ttk.Label(hdr_text, text=size_line, font=("Segoe UI", 9)).pack(anchor="w", pady=(2, 0))
+
+        ttk.Label(frame, text="Address", font=("Segoe UI", 9)).pack(anchor="w")
+        addr_var = tk.StringVar(value=item.url or "")
+        addr_entry = ttk.Entry(frame, textvariable=addr_var, width=64, state="readonly")
+        addr_entry.pack(fill="x", pady=(2, 8))
+
+        ttk.Label(frame, text="The file saved as", font=("Segoe UI", 9)).pack(anchor="w")
+        saved_var = tk.StringVar(value=os.path.normpath(item.full_path or ""))
+        saved_entry = ttk.Entry(frame, textvariable=saved_var, width=64, state="readonly")
+        saved_entry.pack(fill="x", pady=(2, 12))
 
         btns = ttk.Frame(frame)
-        btns.grid(row=6, column=0, columnspan=2, sticky="e")
-        ttk.Button(btns, text="Open", command=self._open_file).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Open With...", command=self._open_with).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Open Folder", command=self._open_folder).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Close", command=self._close).pack(side="left")
+        btns.pack(fill="x", pady=(0, 8))
+        ttk.Button(btns, text="Open", width=11, command=self._open_file).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Open with...", width=12, command=self._open_with).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Open folder", width=12, command=self._open_folder).pack(side="left", padx=(0, 14))
+        ttk.Button(btns, text="Close", width=11, command=self._close).pack(side="right")
+
+        self.dont_show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame, text="Don't show this dialog again", variable=self.dont_show_var).pack(anchor="w")
         if parent_visible:
             center_window(self, parent)
         bring_to_front(self, center_on_screen=(not parent_visible), keep_topmost=True)

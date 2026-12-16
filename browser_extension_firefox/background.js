@@ -495,11 +495,11 @@ async function sendToPollyIT(payload) {
       let syncKey = payload.url;
       try { syncKey = new URL(payload.url).hostname || payload.url; } catch {}
       const lastTs = _cookieSyncTs.get(syncKey) || 0;
-      if (Date.now() - lastTs > 45000) {
+      if (Date.now() - lastTs > 120000) {
         const cookiePromise = exportNetscapeCookies([payload.url, payload.referrer || ""]);
         const ck = await Promise.race([
           cookiePromise,
-          new Promise((r) => setTimeout(() => r(""), 120))
+          new Promise((r) => setTimeout(() => r(""), 50))
         ]);
         if (ck) {
           payload = Object.assign({}, payload, { cookies_txt: ck });
@@ -516,6 +516,19 @@ async function sendToPollyIT(payload) {
             }
           }).catch(() => {});
         }
+      } else if (Date.now() - lastTs > 45000) {
+        _cookieSyncTs.set(syncKey, Date.now());
+        exportNetscapeCookies([payload.url, payload.referrer || ""])
+          .then((bgCk) => {
+            if (bgCk) {
+              fetch(`${BRIDGE_URL}/api/cookies`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ cookies_txt: bgCk })
+              }).catch(() => {});
+            }
+          })
+          .catch(() => {});
       }
     }
   } catch {}
@@ -902,6 +915,41 @@ async function sendBlobToPollyIT(url, downloadItem, explicitName = "") {
 }
 
 const sheetsRespCache = new Map();
+const _sheetTabUrlById = new Map();
+let _lastSheetTabUrl = "";
+
+function _isSheetUrl(url) {
+  return /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(url || "");
+}
+
+function prewarmGoogleSheetsCookies(sheetUrl) {
+  if (!_isSheetUrl(sheetUrl) || !memBridgeOnline) return;
+  const now = Date.now();
+  const lastTs = _cookieSyncTs.get("docs.google.com") || 0;
+  if (now - lastTs < 35000) return;
+  _cookieSyncTs.set("docs.google.com", now);
+  exportNetscapeCookies([sheetUrl, "https://docs.google.com/"])
+    .then((ck) => {
+      if (!ck) return;
+      _cookieSyncTs.set("docs.google.com", Date.now());
+      _cookieSyncTs.set("googleusercontent.com", Date.now());
+      fetch(`${BRIDGE_URL}/api/cookies`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies_txt: ck })
+      }).catch(() => {});
+    })
+    .catch(() => {});
+}
+
+function _trackSheetTabUrl(tabId, url) {
+  if (!_isSheetUrl(url)) return;
+  if (typeof tabId === "number" && tabId >= 0) {
+    _sheetTabUrlById.set(tabId, url);
+  }
+  _lastSheetTabUrl = url;
+  prewarmGoogleSheetsCookies(url);
+}
 
 function isGoogleSheetsPdfUrl(url) {
   return /^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url || "")
@@ -941,6 +989,10 @@ function looksLikeWorkbookPdfName(fname) {
 
 async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1) {
   try {
+    if (typeof tabIdHint === "number" && tabIdHint >= 0) {
+      const cachedUrl = _sheetTabUrlById.get(tabIdHint);
+      if (cachedUrl) return cachedUrl;
+    }
     if (typeof tabIdHint === "number" && tabIdHint >= 0 && chrome.tabs && chrome.tabs.get) {
       const t = await new Promise((resolve) => {
         chrome.tabs.get(tabIdHint, (tab) => {
@@ -948,10 +1000,12 @@ async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1) {
           else resolve(tab || null);
         });
       });
-      if (t && /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(t.url || "")) {
+      if (t && _isSheetUrl(t.url)) {
+        _trackSheetTabUrl(t.id, t.url);
         return t.url;
       }
     }
+    if (_lastSheetTabUrl) return _lastSheetTabUrl;
     if (chrome.tabs && chrome.tabs.query) {
       const tabs = await new Promise((resolve) => {
         chrome.tabs.query({ active: true, currentWindow: true }, (list) => {
@@ -1155,6 +1209,7 @@ try {
   if (chrome.tabs && chrome.tabs.onCreated) {
     chrome.tabs.onCreated.addListener((tab) => {
       const u = tab?.pendingUrl || tab?.url || "";
+      if (_isSheetUrl(u)) _trackSheetTabUrl(tab.id, u);
       if (u.startsWith("blob:http")) maybeCaptureBlobTab(tab.id, u, tab.openerTabId);
     });
   }
@@ -1165,7 +1220,19 @@ try {
         mediaByTab.delete(tabId);
       }
       const u = changeInfo?.url || tab?.pendingUrl || tab?.url || "";
+      if (_isSheetUrl(u)) _trackSheetTabUrl(tabId, u);
       if (u.startsWith("blob:http")) maybeCaptureBlobTab(tabId, u, tab?.openerTabId);
+    });
+  }
+  if (chrome.tabs && chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener((activeInfo) => {
+      if (!activeInfo || typeof activeInfo.tabId !== "number") return;
+      try {
+        chrome.tabs.get(activeInfo.tabId, (tab) => {
+          if (chrome.runtime.lastError || !tab) return;
+          if (_isSheetUrl(tab.url)) _trackSheetTabUrl(tab.id, tab.url);
+        });
+      } catch {}
     });
   }
 } catch {}
@@ -1342,19 +1409,32 @@ async function interceptBrowserDownload(downloadItem, isDetermining = false, sug
 // synchronously hold Save-As dialog (`return true`) before cancelling & handing off to PDM.
 chrome.downloads.onCreated.addListener((downloadItem) => {
   if (!downloadItem || !shouldClaimInDetermining(downloadItem)) return;
-  try {
-    chrome.downloads.pause(downloadItem.id, () => {
+  const itemUrl = downloadItem.finalUrl || downloadItem.url || "";
+  if (wasRecentlySent(itemUrl) || (downloadItem.url && wasRecentlySent(downloadItem.url))) {
+    handledDownloadIds.add(downloadItem.id);
+    chrome.downloads.cancel(downloadItem.id, () => {
       void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: downloadItem.id }, () => {
+        void chrome.runtime.lastError;
+      });
     });
-  } catch {}
+    return;
+  }
 
   if (!chrome.downloads.onDeterminingFilename) {
+    try {
+      chrome.downloads.pause(downloadItem.id, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
     interceptBrowserDownload(downloadItem, false, null);
     return;
   }
 
-  // Safety fallback only if Chrome doesn't fire onDeterminingFilename within 2500ms (http/https) or 400ms
-  const _fallbackDelayMs = /^https?:/i.test(downloadItem.url || "") ? 2500 : 400;
+  // Safety fallback only if Chrome doesn't fire onDeterminingFilename promptly
+  const _fallbackDelayMs = isGoogleSheetsPdfUrl(itemUrl)
+    ? 150
+    : (/^https?:/i.test(itemUrl) ? 900 : 300);
   setTimeout(() => {
     if (!handledDownloadIds.has(downloadItem.id)) {
       chrome.downloads.search({ id: downloadItem.id }, (items) => {

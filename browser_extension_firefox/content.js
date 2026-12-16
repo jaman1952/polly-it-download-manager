@@ -880,7 +880,8 @@
 
     function warmup() {
       const rect = mediaEl.getBoundingClientRect();
-      if (isMediaVisibleEnough(rect) || wrapHovered) {
+      const isYtWatch = /youtube\.com\/(?:watch|shorts)/i.test(window.location.href || "");
+      if (isMediaVisibleEnough(rect) || wrapHovered || isYtWatch) {
         fetchFormatsCached(resolveStableInfo(), null, mediaEl);
       }
     }
@@ -1087,7 +1088,7 @@
         lastPageUrl = window.location.href;
         dismissed = false;
         closeDropdown();
-        setTimeout(warmup, 700);
+        setTimeout(warmup, 150);
       }
     };
     window.addEventListener("yt-navigate-finish", handleSpaNav);

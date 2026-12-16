@@ -568,8 +568,35 @@ def get_browser_cookiefile() -> str | None:
     return None
 
 
+_EJS_CACHE_PATCHED = False
+_YTDLP_CACHE_PRUNE_AT = 0.0
+
+
+def _get_ytdlp_cache_dir() -> str:
+    """Return persistent yt-dlp cache directory and prune old challenge-solver entries."""
+    global _YTDLP_CACHE_PRUNE_AT
+    cache_dir = DATA_DIR / "ytdlp_cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        now = time.monotonic()
+        if now - _YTDLP_CACHE_PRUNE_AT > 300.0:
+            _YTDLP_CACHE_PRUNE_AT = now
+            cs_dir = cache_dir / "challenge-solver"
+            if cs_dir.is_dir():
+                files = sorted(cs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for old in files[10:]:
+                    try:
+                        old.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+    return str(cache_dir)
+
+
 def _apply_ytdlp_runtime_opts(opts: dict) -> None:
-    """Attach bundled QuickJS/Deno JS runtime, EJS challenge scripts, and synced browser cookies."""
+    """Attach bundled QuickJS/Deno JS runtime, EJS challenge scripts, player cache, and synced cookies."""
+    global _EJS_CACHE_PATCHED
     rt = find_js_runtime()
     if rt:
         rt_name, rt_path = rt
@@ -578,6 +605,14 @@ def _apply_ytdlp_runtime_opts(opts: dict) -> None:
             import yt_dlp_ejs  # noqa: F401
         except Exception:
             opts["remote_components"] = ["ejs:github"]
+    if not _EJS_CACHE_PATCHED:
+        try:
+            from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP
+            EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+            _EJS_CACHE_PATCHED = True
+        except Exception:
+            pass
+    opts.setdefault("cachedir", _get_ytdlp_cache_dir())
     ex_args = dict(opts.get("extractor_args") or {})
     yt_args = dict(ex_args.get("youtube") or {})
     yt_args.setdefault("skip", ["hls", "translated_subs"])
@@ -902,7 +937,7 @@ def _resolve_and_cache_ytdlp_info(
             is_owner = True
 
     if not is_owner and wait_ev is not None:
-        wait_ev.wait(timeout=max_seconds)
+        wait_ev.wait(timeout=max(max_seconds, 32.0))
         resolved = _get_cached_ytdlp_info(url)
         if resolved is not None and (not need_video_heights or _info_has_video_heights(resolved)):
             return resolved
@@ -2444,7 +2479,14 @@ class DownloadTask:
             if not su.startswith(("http://", "https://")) or proto not in ("https", "http"):
                 return False
             hdrs = dict(s.get("http_headers") or {"User-Agent": USER_AGENT})
-            cl = int(s.get("filesize") or 0)
+            cl = int(s.get("filesize") or s.get("filesize_approx") or 0)
+            if cl <= 0 and "clen=" in su:
+                try:
+                    qs_clen = urllib.parse.parse_qs(urllib.parse.urlparse(su).query).get("clen")
+                    if qs_clen and qs_clen[0].isdigit():
+                        cl = int(qs_clen[0])
+                except Exception:
+                    pass
             ar = cl > 0
             if cl <= 0:
                 try:

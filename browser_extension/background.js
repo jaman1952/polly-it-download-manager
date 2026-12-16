@@ -492,16 +492,29 @@ injectHooksIntoOpenTabs();
 async function sendToPollyIT(payload) {
   try {
     if (payload && payload.url && !payload.cookies_txt) {
-      const syncKey = `${payload.url}|${payload.referrer || ""}`;
+      let syncKey = payload.url;
+      try { syncKey = new URL(payload.url).hostname || payload.url; } catch {}
       const lastTs = _cookieSyncTs.get(syncKey) || 0;
-      if (Date.now() - lastTs > 15000) {
+      if (Date.now() - lastTs > 45000) {
+        const cookiePromise = exportNetscapeCookies([payload.url, payload.referrer || ""]);
         const ck = await Promise.race([
-          exportNetscapeCookies([payload.url, payload.referrer || ""]),
-          new Promise((r) => setTimeout(() => r(""), 800))
+          cookiePromise,
+          new Promise((r) => setTimeout(() => r(""), 120))
         ]);
         if (ck) {
           payload = Object.assign({}, payload, { cookies_txt: ck });
           _cookieSyncTs.set(syncKey, Date.now());
+        } else {
+          cookiePromise.then((lateCk) => {
+            if (lateCk) {
+              _cookieSyncTs.set(syncKey, Date.now());
+              fetch(`${BRIDGE_URL}/api/cookies`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ cookies_txt: lateCk })
+              }).catch(() => {});
+            }
+          }).catch(() => {});
         }
       }
     }

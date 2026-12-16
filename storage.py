@@ -94,6 +94,14 @@ class StorageManager:
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA cache_size=-4000")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            pass
         self._init_db()
 
     def _init_db(self) -> None:
@@ -249,12 +257,11 @@ class StorageManager:
                     item.last_modified,
                 ),
             )
-            self._conn.commit()
             item.id = cur.lastrowid
             if item.queue_order == 0 and item.id is not None:
                 item.queue_order = item.id
                 self._conn.execute("UPDATE downloads SET queue_order = ? WHERE id = ?", (item.queue_order, item.id))
-                self._conn.commit()
+            self._conn.commit()
         return item
 
     def update_download(self, item: DownloadItem) -> None:

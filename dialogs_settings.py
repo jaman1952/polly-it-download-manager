@@ -69,8 +69,9 @@ def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False, keep_topmos
 
     if center_on_screen:
         center_window(win, None)
+    else:
+        win.update_idletasks()
     win.deiconify()
-    win.update_idletasks()
     win.attributes("-topmost", True)
     win.lift()
     try:

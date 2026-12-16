@@ -459,18 +459,87 @@ def save_browser_cookies_netscape(netscape_text: str) -> str | None:
 
 _COOKIE_JAR_LOCK = threading.Lock()
 _COOKIE_JAR_CACHE: tuple[str, int, int, list] | None = None
+_MEM_COOKIES_DIGEST: bytes | None = None
+_MEM_COOKIES_LIST: list = []
+
+
+def stage_extension_cookies_fast(netscape_text: str) -> None:
+    """Apply Netscape cookies in memory immediately (<1ms) and persist to disk in background."""
+    global _MEM_COOKIES_DIGEST, _MEM_COOKIES_LIST
+    text = (netscape_text or "").strip()
+    if not text:
+        return
+    try:
+        import hashlib
+        import http.cookiejar
+
+        digest = hashlib.sha256(text.encode("utf-8", "ignore")).digest()
+        with _COOKIE_JAR_LOCK:
+            if _MEM_COOKIES_DIGEST == digest:
+                return
+            _MEM_COOKIES_DIGEST = digest
+        jar = http.cookiejar.MozillaCookieJar()
+        # Parse Netscape lines cleanly in RAM without touching disk
+        lines = text.splitlines()
+        parsed: list = []
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            domain, domain_specified, path, secure, expires, name, value = parts[:7]
+            try:
+                exp_val = int(float(expires)) if expires else None
+            except Exception:
+                exp_val = None
+            c = http.cookiejar.Cookie(
+                version=0,
+                name=name,
+                value=value,
+                port=None,
+                port_specified=False,
+                domain=domain,
+                domain_specified=(domain_specified.upper() == "TRUE"),
+                domain_initial_dot=domain.startswith("."),
+                path=path or "/",
+                path_specified=True,
+                secure=(secure.upper() == "TRUE"),
+                expires=exp_val,
+                discard=False,
+                comment=None,
+                comment_url=None,
+                rest={},
+                rfc2109=False,
+            )
+            jar.set_cookie(c)
+            parsed.append(c)
+        if parsed:
+            with _COOKIE_JAR_LOCK:
+                _MEM_COOKIES_LIST = parsed
+        threading.Thread(target=save_browser_cookies_netscape, args=(text,), daemon=True).start()
+    except Exception:
+        pass
 
 
 def _load_browser_cookies_into_session(sess: requests.Session) -> None:
     """Attach synced browser cookies to a requests.Session when available."""
     global _COOKIE_JAR_CACHE
-    cookiefile = get_browser_cookiefile()
-    if not cookiefile:
-        return
     try:
         import copy
         import http.cookiejar
 
+        with _COOKIE_JAR_LOCK:
+            mem_list = list(_MEM_COOKIES_LIST)
+        if mem_list:
+            for c in mem_list:
+                sess.cookies.set_cookie(copy.copy(c))
+            return
+
+        cookiefile = get_browser_cookiefile()
+        if not cookiefile:
+            return
         st = os.stat(cookiefile)
         sig = (cookiefile, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
         cookies_list = None
@@ -1541,9 +1610,53 @@ def get_video_formats(
                     ev.set()
 
 
+_SSL_CTX_LOCK = threading.Lock()
+_SHARED_SSL_CTX = None
+
+
+def _get_shared_ssl_context():
+    """Return a cached SSLContext so multi-connection sessions never re-parse certifi CA bundles."""
+    global _SHARED_SSL_CTX
+    if _SHARED_SSL_CTX is not None:
+        return _SHARED_SSL_CTX
+    with _SSL_CTX_LOCK:
+        if _SHARED_SSL_CTX is None:
+            import ssl
+            try:
+                import certifi
+                _SHARED_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                _SHARED_SSL_CTX = ssl.create_default_context()
+    return _SHARED_SSL_CTX
+
+
+class _FastHTTPAdapter(requests.adapters.HTTPAdapter):
+    """HTTPAdapter reusing a shared SSLContext across threads to cut TLS setup overhead on low-spec PCs."""
+
+    def __init__(self, ssl_ctx, *args, **kwargs):
+        self._ssl_ctx = ssl_ctx
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        if self._ssl_ctx is not None:
+            pool_kwargs["ssl_context"] = self._ssl_ctx
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        if self._ssl_ctx is not None:
+            proxy_kwargs["ssl_context"] = self._ssl_ctx
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
 def build_session_and_proxies(url: str, settings: dict | None) -> tuple[requests.Session, dict | None]:
-    """Create a requests.Session with browser cookies and IDM Proxy/Socks settings."""
+    """Create a requests.Session with browser cookies, cached SSLContext, and IDM Proxy/Socks settings."""
     sess = requests.Session()
+    try:
+        adapter = _FastHTTPAdapter(_get_shared_ssl_context(), pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+    except Exception:
+        pass
     _load_browser_cookies_into_session(sess)
     if not settings:
         return sess, None
@@ -2135,9 +2248,9 @@ class DownloadTask:
         self.item.last_try = datetime.now().strftime("%b %d")
         self.storage.update_download(self.item)
         self.on_update(self.item)
-        play_sound_event("start", self.get_settings())
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+        play_sound_event("start", self.get_settings())
 
     def stop(self) -> None:
         self._stop_event.set()

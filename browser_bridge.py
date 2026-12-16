@@ -13,7 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from app_config import APP_NAME, APP_VERSION, BRIDGE_HOST, BRIDGE_PORT, DATA_DIR, TEMP_DIR
-from downloader import _prewarm_ytdlp_stream_cache, get_video_formats, is_video_page_url, save_browser_cookies_netscape
+from downloader import (
+    _prewarm_ytdlp_stream_cache,
+    get_video_formats,
+    is_video_page_url,
+    save_browser_cookies_netscape,
+    stage_extension_cookies_fast,
+)
 
 _MIME_EXT_MAP = {
     "application/pdf": ".pdf",
@@ -240,7 +246,7 @@ class BrowserBridgeServer:
                         self._send_json(400, {"error": "Invalid URL"})
                         return
                     if data.get("cookies_txt"):
-                        save_browser_cookies_netscape(str(data["cookies_txt"]))
+                        stage_extension_cookies_fast(str(data["cookies_txt"]))
                     info = get_video_formats(
                         effective_url,
                         page_data=data.get("page_data"),
@@ -257,7 +263,7 @@ class BrowserBridgeServer:
                         self._send_json(400, {"error": "Invalid URL"})
                         return
                     if data.get("cookies_txt"):
-                        save_browser_cookies_netscape(str(data["cookies_txt"]))
+                        stage_extension_cookies_fast(str(data["cookies_txt"]))
                     fmt_spec = str(data.get("format_spec") or "")
                     if is_video_page_url(url) and not fmt_spec.startswith(("__DIRECT__", "__STAGE__")):
                         _prewarm_ytdlp_stream_cache(url)

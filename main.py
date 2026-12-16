@@ -59,7 +59,12 @@ from dialogs import (
     center_window,
     show_about_dialog,
 )
-from downloader import DownloadManagerEngine, check_for_app_update, extract_filename_from_headers_or_url
+from downloader import (
+    DownloadManagerEngine,
+    _get_shared_ssl_context,
+    check_for_app_update,
+    extract_filename_from_headers_or_url,
+)
 from icons import IconStore
 from storage import DownloadItem, GrabberProject, StorageManager
 from tray import SystemTrayIcon
@@ -158,6 +163,7 @@ class PollyITDownloadManager(tk.Tk):
         )
         if self.settings.get("bridge_enabled", True):
             self.bridge.start()
+        threading.Thread(target=_get_shared_ssl_context, daemon=True).start()
 
         self._configure_style()
         self._build_menu()
@@ -178,7 +184,8 @@ class PollyITDownloadManager(tk.Tk):
         if not self._categories_visible:
             self.paned.forget(self.sidebar_frame)
 
-        center_window(self)
+        if not self._boot_minimized:
+            center_window(self)
         self.protocol("WM_DELETE_WINDOW", self._on_window_close)
         self._tray_suppress_unmap = False
         self.bind("<Unmap>", self._on_main_unmap)
@@ -208,7 +215,7 @@ class PollyITDownloadManager(tk.Tk):
         if self._boot_minimized:
             self.withdraw()
 
-        self.after(40, self._poll_ui_queue)
+        self.after(20, self._poll_ui_queue)
         self.after(1500, self._periodic_checks)
         self.after(3000, self._cleanup_temp_updater)
         self.after(5000, lambda: self._check_updates_async(manual=False))
@@ -763,7 +770,7 @@ class PollyITDownloadManager(tk.Tk):
             self._update_toolbar_states()
             self._update_statusbar()
 
-        self.after(40, self._poll_ui_queue)
+        self.after(20, self._poll_ui_queue)
 
     def _on_download_completed(self, item: DownloadItem) -> None:
         if item.open_on_complete and os.path.exists(item.full_path):

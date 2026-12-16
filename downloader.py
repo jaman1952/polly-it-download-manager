@@ -256,22 +256,36 @@ def extract_filename_from_headers_or_url(headers: dict, url: str) -> str:
     return clean
 
 
-def _sanitize_filename(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip()
+def _sanitize_filename(name: str, max_len: int = 150) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip().rstrip(" .")
+    if max_len > 16 and len(cleaned) > max_len:
+        stem, ext = os.path.splitext(cleaned)
+        if ext and len(ext) <= 16:
+            keep = max(8, max_len - len(ext))
+            cleaned = stem[:keep].rstrip(" ._") + ext
+        else:
+            cleaned = cleaned[:max_len].rstrip(" ._")
     return cleaned or "downloaded_file"
 
 
 def unique_filepath(directory: str, filename: str) -> str:
-    """Return a non-colliding file path in directory."""
+    """Return a non-colliding file path in directory within Windows path limits."""
     os.makedirs(directory, exist_ok=True)
-    candidate = os.path.join(directory, filename)
+    safe_name = _sanitize_filename(filename, max_len=160)
+    if sys.platform == "win32":
+        max_name_len = max(24, min(160, 240 - len(directory) - 1))
+        if len(safe_name) > max_name_len:
+            safe_name = _sanitize_filename(safe_name, max_len=max_name_len)
+    candidate = os.path.join(directory, safe_name)
     if not os.path.exists(candidate):
         return candidate
-    stem = Path(filename).stem
-    suffix = Path(filename).suffix
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
     idx = 1
     while True:
-        candidate = os.path.join(directory, f"{stem}_{idx}{suffix}")
+        tag = f"_{idx}"
+        trim_stem = stem[: max(8, len(stem) - len(tag))] if len(stem) + len(tag) + len(suffix) > 160 else stem
+        candidate = os.path.join(directory, f"{trim_stem}{tag}{suffix}")
         if not os.path.exists(candidate):
             return candidate
         idx += 1
@@ -2643,27 +2657,35 @@ class DownloadTask:
         if want_mp3 and ffmpeg_path:
             self.item.merge_pct = 99.0
             self.on_update(self.item)
+            merged_tmp = temp_dir / f"dl_{self.item.id}_merged{Path(dest).suffix or '.mp3'}"
             res = subprocess.run(
-                [ffmpeg_path, "-y", "-i", str(assembled[0]), "-vn", "-ab", "320k", dest],
+                [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-i", str(assembled[0]), "-vn", "-ab", "320k", str(merged_tmp)],
                 creationflags=cf_flags,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 check=False,
             )
             if res.returncode != 0:
-                raise RuntimeError(f"FFmpeg audio conversion failed: {res.stderr.decode(errors='ignore')[:200]}")
+                merged_tmp.unlink(missing_ok=True)
+                err_tail = res.stderr.decode(errors="ignore").strip()[-350:]
+                raise RuntimeError(f"FFmpeg audio conversion failed: {err_tail}")
+            shutil.move(str(merged_tmp), dest)
         elif len(assembled) == 2 and ffmpeg_path:
             self.item.merge_pct = 99.0
             self.on_update(self.item)
+            merged_tmp = temp_dir / f"dl_{self.item.id}_merged{Path(dest).suffix or '.mp4'}"
             res = subprocess.run(
-                [ffmpeg_path, "-y", "-i", str(assembled[0]), "-i", str(assembled[1]), "-c", "copy", dest],
+                [ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y", "-i", str(assembled[0]), "-i", str(assembled[1]), "-c", "copy", str(merged_tmp)],
                 creationflags=cf_flags,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 check=False,
             )
             if res.returncode != 0:
-                raise RuntimeError(f"FFmpeg merge failed: {res.stderr.decode(errors='ignore')[:200]}")
+                merged_tmp.unlink(missing_ok=True)
+                err_tail = res.stderr.decode(errors="ignore").strip()[-350:]
+                raise RuntimeError(f"FFmpeg merge failed: {err_tail}")
+            shutil.move(str(merged_tmp), dest)
         else:
             shutil.move(str(assembled[0]), dest)
 
@@ -2713,7 +2735,7 @@ class DownloadTask:
         import yt_dlp
 
         os.makedirs(self.item.save_dir, exist_ok=True)
-        outtmpl = os.path.join(self.item.save_dir, "%(title)s.%(ext)s")
+        outtmpl = os.path.join(self.item.save_dir, "%(title).140s.%(ext)s")
 
         def progress_hook(d: dict) -> None:
             if self._stop_event.is_set():
@@ -2781,6 +2803,7 @@ class DownloadTask:
             "http_chunk_size": 8 * 1024 * 1024,
             "concurrent_fragment_downloads": min(16, max(4, ytdlp_conns)),
             "buffersize": 262144,
+            "windowsfilenames": True,
         }
         _apply_ytdlp_runtime_opts(ydl_opts)
         if ffmpeg_path:

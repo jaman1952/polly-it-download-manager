@@ -468,6 +468,7 @@ function injectHooksIntoOpenTabs() {
       if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
       tabs.forEach((t) => {
         if (!t || t.id < 0 || !t.url || !t.url.startsWith("http")) return;
+        if (_isSheetUrl(t.url)) _trackSheetTabUrl(t.id, t.url);
         try {
           if (chrome.scripting && chrome.scripting.executeScript) {
             chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, world: "MAIN", files: ["blob_hook.js"] }, () => { void chrome.runtime.lastError; });
@@ -916,10 +917,31 @@ async function sendBlobToPollyIT(url, downloadItem, explicitName = "") {
 
 const sheetsRespCache = new Map();
 const _sheetTabUrlById = new Map();
+const _sheetTabUrlBySheetId = new Map();
 let _lastSheetTabUrl = "";
 
 function _isSheetUrl(url) {
   return /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(url || "");
+}
+
+function _extractSheetIdFromUrl(url) {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    const m = u.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (m) return m[1];
+    if (u.hostname.endsWith("googleusercontent.com")) {
+      const qId = u.searchParams.get("id");
+      if (qId) return qId;
+      const pm = u.pathname.match(/\/pdf\/(?:[^/]+\/)+([a-zA-Z0-9_-]{15,})/);
+      if (pm) return pm[1];
+    }
+  } catch {}
+  return "";
+}
+
+function _hasSheetGid(url) {
+  return /(?:[?#&])gid=[0-9]+/i.test(url || "");
 }
 
 function prewarmGoogleSheetsCookies(sheetUrl) {
@@ -946,6 +968,13 @@ function _trackSheetTabUrl(tabId, url) {
   if (!_isSheetUrl(url)) return;
   if (typeof tabId === "number" && tabId >= 0) {
     _sheetTabUrlById.set(tabId, url);
+  }
+  const sid = _extractSheetIdFromUrl(url);
+  if (sid) {
+    const prev = _sheetTabUrlBySheetId.get(sid) || "";
+    if (_hasSheetGid(url) || !_hasSheetGid(prev)) {
+      _sheetTabUrlBySheetId.set(sid, url);
+    }
   }
   _lastSheetTabUrl = url;
   prewarmGoogleSheetsCookies(url);
@@ -987,11 +1016,19 @@ function looksLikeWorkbookPdfName(fname) {
   return !/ - .+\.pdf$/i.test(s);
 }
 
-async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1) {
+async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1, targetUrlHint = "") {
+  const targetSheetId = _extractSheetIdFromUrl(targetUrlHint);
+  const matchesTarget = (candidateUrl) => {
+    if (!_isSheetUrl(candidateUrl)) return false;
+    if (!targetSheetId) return true;
+    return _extractSheetIdFromUrl(candidateUrl) === targetSheetId;
+  };
   try {
     if (typeof tabIdHint === "number" && tabIdHint >= 0) {
       const cachedUrl = _sheetTabUrlById.get(tabIdHint);
-      if (cachedUrl) return cachedUrl;
+      if (cachedUrl && matchesTarget(cachedUrl) && _hasSheetGid(cachedUrl)) {
+        return cachedUrl;
+      }
     }
     if (typeof tabIdHint === "number" && tabIdHint >= 0 && chrome.tabs && chrome.tabs.get) {
       const t = await new Promise((resolve) => {
@@ -1000,33 +1037,39 @@ async function resolveActiveGoogleSheetsTabUrl(tabIdHint = -1) {
           else resolve(tab || null);
         });
       });
-      if (t && _isSheetUrl(t.url)) {
+      if (t && matchesTarget(t.url)) {
         _trackSheetTabUrl(t.id, t.url);
-        return t.url;
+        if (_hasSheetGid(t.url)) return t.url;
       }
     }
-    if (_lastSheetTabUrl) return _lastSheetTabUrl;
+    if (targetSheetId) {
+      const bySid = _sheetTabUrlBySheetId.get(targetSheetId);
+      if (bySid && _hasSheetGid(bySid)) return bySid;
+    } else if (_lastSheetTabUrl && _hasSheetGid(_lastSheetTabUrl)) {
+      return _lastSheetTabUrl;
+    }
     if (chrome.tabs && chrome.tabs.query) {
-      const tabs = await new Promise((resolve) => {
-        chrome.tabs.query({ active: true, currentWindow: true }, (list) => {
+      const allSheetTabs = await new Promise((resolve) => {
+        chrome.tabs.query({ url: "https://docs.google.com/spreadsheets/d/*" }, (list) => {
           if (chrome.runtime.lastError) resolve([]);
           else resolve(list || []);
         });
       });
-      for (const t of tabs) {
-        if (t && /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(t.url || "")) {
-          return t.url;
-        }
+      for (const t of allSheetTabs) {
+        if (t && _isSheetUrl(t.url)) _trackSheetTabUrl(t.id, t.url);
       }
-      const anyTabs = await new Promise((resolve) => {
-        chrome.tabs.query({ active: true, url: "https://docs.google.com/spreadsheets/d/*" }, (list) => {
-          if (chrome.runtime.lastError) resolve([]);
-          else resolve(list || []);
-        });
-      });
-      if (anyTabs.length && anyTabs[0].url) {
-        return anyTabs[0].url;
-      }
+      const best =
+        allSheetTabs.find((t) => t && t.active && matchesTarget(t.url) && _hasSheetGid(t.url)) ||
+        allSheetTabs.find((t) => t && matchesTarget(t.url) && _hasSheetGid(t.url)) ||
+        allSheetTabs.find((t) => t && t.active && matchesTarget(t.url)) ||
+        allSheetTabs.find((t) => t && matchesTarget(t.url));
+      if (best && best.url) return best.url;
+    }
+    if (targetSheetId && _sheetTabUrlBySheetId.get(targetSheetId)) {
+      return _sheetTabUrlBySheetId.get(targetSheetId);
+    }
+    if (!targetSheetId && _lastSheetTabUrl) {
+      return _lastSheetTabUrl;
     }
   } catch {}
   return "";
@@ -1065,7 +1108,7 @@ async function fetchAndStagePdfToPollyIT(url, referrer, fallbackFilename = "", t
   let sourceUrl = url;
 
   if (/^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url)) {
-    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint);
+    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint, url);
     const parsedSheet = buildGoogleSheetPdfExportUrl(effTabUrl);
     if (parsedSheet && parsedSheet.gid && (!res || looksLikeWorkbookPdfName(fname))) {
       const sheetRes = await fetchSinglePdfPayload(parsedSheet.exportUrl);
@@ -1105,7 +1148,7 @@ async function prepareGoogleSheetHandoff(url, referrer, fallbackFilename = "", t
   let fname = fallbackFilename || "";
   let effReferrer = referrer || "https://docs.google.com/";
   if (/^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url)) {
-    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint);
+    const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint, url);
     const parsedSheet = buildGoogleSheetPdfExportUrl(effTabUrl);
     if (parsedSheet && parsedSheet.gid && looksLikeWorkbookPdfName(fname)) {
       targetUrl = parsedSheet.exportUrl;

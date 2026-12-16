@@ -1951,7 +1951,7 @@ class _PrefetchedStream:
     def _drain(self, resp: requests.Response, sess: requests.Session) -> None:
         try:
             with open(self.temp_path, "wb", buffering=262144) as fh:
-                for chunk in resp.iter_content(chunk_size=65536):
+                for chunk in resp.iter_content(chunk_size=16384):
                     if self.abort_event.is_set():
                         self.ok = False
                         return
@@ -3123,7 +3123,7 @@ class DownloadTask:
             self.item.last_modified = resp.headers.get("Last-Modified") or self.item.last_modified
 
             with open(part_path, mode, buffering=1024 * 1024) as f:
-                for chunk in resp.iter_content(chunk_size=262144):
+                for chunk in resp.iter_content(chunk_size=32768):
                     if self._stop_event.is_set():
                         return
                     if chunk:
@@ -3195,7 +3195,7 @@ class DownloadTask:
                                         f"Expected HTTP 206 Partial Content for range {cur}-{sub_end}, got {resp.status_code}"
                                     )
                                 sub_limit = sub_end + 1
-                                for chunk in resp.iter_content(chunk_size=262144):
+                                for chunk in resp.iter_content(chunk_size=32768):
                                     if self._stop_event.is_set():
                                         f.flush()
                                         return

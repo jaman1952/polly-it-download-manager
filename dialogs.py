@@ -25,6 +25,7 @@ from app_config import (
     FIREFOX_EXTENSION_DIR,
     GITHUB_RELEASES_WEB,
     categorize_filename,
+    clean_subprocess_env,
     format_eta,
     format_size,
     format_speed,
@@ -2233,7 +2234,10 @@ class UpdateAvailableDialog(tk.Toplevel):
                     self.progress["value"] = 100
                     self.status_var.set("Installing update automatically...")
                     try:
-                        subprocess.Popen(_build_updater_command(path))
+                        subprocess.Popen(
+                            _build_updater_command(path),
+                            env=clean_subprocess_env(),
+                        )
                     except Exception as exc:
                         messagebox.showerror(
                             "Update Error",

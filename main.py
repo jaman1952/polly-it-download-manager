@@ -28,6 +28,7 @@ from app_config import (
     FIREFOX_EXTENSION_DIR,
     RESOURCE_DIR,
     categorize_filename,
+    clean_subprocess_env,
     ensure_dirs,
     format_eta,
     format_size,
@@ -2441,7 +2442,11 @@ def run_native_messaging_host() -> None:
     )
     if action == "launch" and installed and not _activate_existing_instance():
         try:
-            subprocess.Popen([sys.executable], cwd=str(Path(sys.executable).parent))
+            subprocess.Popen(
+                [sys.executable],
+                cwd=str(Path(sys.executable).parent),
+                env=clean_subprocess_env(),
+            )
         except Exception:
             pass
 

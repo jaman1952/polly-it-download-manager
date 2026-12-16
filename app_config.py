@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Polly IT Download Manager"
-APP_VERSION = "2.1.12"
+APP_VERSION = "2.1.13"
 GITHUB_REPO = "jaman1952/polly-it-download-manager"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases"
@@ -438,3 +438,25 @@ def format_eta(seconds: float | None) -> str:
     if minutes > 0:
         return f"{minutes:d}m {secs:02d}s"
     return f"{secs:d}s"
+
+
+_PYI_ENV_KEYS = (
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+)
+
+
+def clean_subprocess_env() -> dict[str, str]:
+    """Return environment without PyInstaller/Python overrides so child EXEs boot cleanly."""
+    env = os.environ.copy()
+    for key in _PYI_ENV_KEYS:
+        env.pop(key, None)
+    return env

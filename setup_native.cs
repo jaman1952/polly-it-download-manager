@@ -15,15 +15,15 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Polly IT Download Manager Setup")]
 [assembly: AssemblyProduct("Polly IT Download Manager")]
 [assembly: AssemblyCompany("Polly IT")]
-[assembly: AssemblyVersion("2.1.12.0")]
-[assembly: AssemblyFileVersion("2.1.12.0")]
+[assembly: AssemblyVersion("2.1.13.0")]
+[assembly: AssemblyFileVersion("2.1.13.0")]
 
 namespace PollyITSetup
 {
     static class Program
     {
         public const string APP_NAME = "Polly IT Download Manager";
-        public const string APP_VERSION = "2.1.12";
+        public const string APP_VERSION = "2.1.13";
         public const string EXE_NAME = "PollyITDownloadManager.exe";
         public const string FIXED_EXT_ID = "ideopdejjhnnmbjipfjkodlafkpniofm";
         public const string EDGE_STORE_EXT_ID = "adhfnkeapaimlkfndoaeonkkbbhpdlob";
@@ -38,9 +38,31 @@ namespace PollyITSetup
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        private static void ClearPythonBootEnv()
+        {
+            string[] keys = new[]
+            {
+                "_PYI_APPLICATION_HOME_DIR",
+                "_PYI_ARCHIVE_FILE",
+                "_PYI_PARENT_PROCESS_LEVEL",
+                "_PYI_SPLASH_IPC",
+                "_MEIPASS",
+                "_MEIPASS2",
+                "PYTHONHOME",
+                "PYTHONPATH",
+                "TCL_LIBRARY",
+                "TK_LIBRARY"
+            };
+            foreach (string k in keys)
+            {
+                try { Environment.SetEnvironmentVariable(k, null); } catch { }
+            }
+        }
+
         [STAThread]
         static void Main(string[] args)
         {
+            ClearPythonBootEnv();
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -857,27 +879,45 @@ namespace PollyITSetup
             }
         }
 
+        private static void MoveOrCopyDirectory(string src, string dst)
+        {
+            if (Directory.Exists(dst))
+                try { Directory.Delete(dst, true); } catch { }
+            try
+            {
+                Directory.Move(src, dst);
+                return;
+            }
+            catch { }
+            CopyDirectory(src, dst);
+            try { Directory.Delete(src, true); } catch { }
+        }
+
+        private static void MoveOrCopyFile(string src, string dst)
+        {
+            if (File.Exists(dst))
+                try { File.SetAttributes(dst, FileAttributes.Normal); File.Delete(dst); } catch { }
+            try
+            {
+                File.Move(src, dst);
+                return;
+            }
+            catch { }
+            File.Copy(src, dst, true);
+            try { File.Delete(src); } catch { }
+        }
+
         private void RunInstall()
         {
             string tmpArchive = Path.Combine(Path.GetTempPath(), "pollyit_payload_" + Guid.NewGuid().ToString("N") + ".tar.xz");
+            string stageParent = Path.GetDirectoryName(installDir);
+            if (string.IsNullOrEmpty(stageParent) || !Directory.Exists(stageParent))
+                stageParent = Path.GetTempPath();
+            string stageDir = Path.Combine(stageParent, "_pollyit_stage_" + Guid.NewGuid().ToString("N"));
             var staleTrash = new List<string>();
             try
             {
-                SetProgress(8, "Closing running instances...");
-                StopRunningInstances();
-
-                if (installMode == "fresh" && Directory.Exists(installDir) && existingInstall != null
-                    && string.Equals(installDir, existingInstall.PathDir, StringComparison.OrdinalIgnoreCase))
-                {
-                    SetProgress(15, "Cleaning previous program files...");
-                    try { Directory.Delete(installDir, true); } catch { }
-                }
-
-                SetProgress(18, "Refreshing runtime libraries...");
-                MoveOrDeleteRuntime(installDir, staleTrash);
-                Directory.CreateDirectory(installDir);
-
-                SetProgress(22, "Unpacking compressed application archive...");
+                SetProgress(12, "Unpacking compressed application archive...");
                 Assembly asm = Assembly.GetExecutingAssembly();
                 string resName = null;
                 foreach (string rn in asm.GetManifestResourceNames())
@@ -902,46 +942,81 @@ namespace PollyITSetup
                     {
                         dst.Write(buf, 0, read);
                         copied += read;
-                        int pct = 22 + (int)(copied * 30 / total);
+                        int pct = 12 + (int)(copied * 26 / total);
                         SetProgress(pct, "Staging installation archive...");
                     }
                 }
 
-                SetProgress(55, "Extracting application files (LZMA2)...");
+                SetProgress(42, "Extracting application files (LZMA2)...");
+                try
+                {
+                    Directory.CreateDirectory(stageDir);
+                }
+                catch
+                {
+                    stageDir = Path.Combine(Path.GetTempPath(), "_pollyit_stage_" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(stageDir);
+                }
                 string tarExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "tar.exe");
                 if (!File.Exists(tarExe)) tarExe = "tar.exe";
 
                 int tarExit = 0;
                 string tarErr = "";
-                for (int attempt = 0; attempt < 2; attempt++)
+                var psi = new ProcessStartInfo
                 {
-                    if (attempt > 0)
-                    {
-                        StopRunningInstances();
-                        MoveOrDeleteRuntime(installDir, staleTrash);
-                        Thread.Sleep(300);
-                    }
-                    var psi = new ProcessStartInfo
-                    {
-                        FileName = tarExe,
-                        Arguments = "-xf \"" + tmpArchive + "\" -C \"" + installDir + "\"",
-                        UseShellExecute = false,
-                        CreateNoWindow = true,
-                        RedirectStandardError = true
-                    };
-                    using (Process proc = Process.Start(psi))
-                    {
-                        tarErr = proc.StandardError.ReadToEnd();
-                        proc.WaitForExit();
-                        tarExit = proc.ExitCode;
-                    }
-                    if (tarExit == 0) break;
+                    FileName = tarExe,
+                    Arguments = "-xf \"" + tmpArchive + "\" -C \"" + stageDir + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardError = true
+                };
+                using (Process proc = Process.Start(psi))
+                {
+                    tarErr = proc.StandardError.ReadToEnd();
+                    proc.WaitForExit();
+                    tarExit = proc.ExitCode;
                 }
                 if (tarExit != 0)
                     throw new InvalidOperationException("Archive extraction failed (" + tarExit + "): " + tarErr);
 
+                string stagedExe = Path.Combine(stageDir, Program.EXE_NAME);
+                string stagedInternal = Path.Combine(stageDir, "_internal");
+                if (!File.Exists(stagedExe) || !File.Exists(Path.Combine(stagedInternal, "python312.dll")))
+                    throw new InvalidOperationException("Staged Python runtime is incomplete.");
+
+                SetProgress(64, "Closing running instances...");
+                StopRunningInstances();
+
+                if (installMode == "fresh" && Directory.Exists(installDir) && existingInstall != null
+                    && string.Equals(installDir, existingInstall.PathDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    SetProgress(68, "Cleaning previous program files...");
+                    try { Directory.Delete(installDir, true); } catch { }
+                }
+
+                SetProgress(72, "Refreshing runtime libraries...");
+                MoveOrDeleteRuntime(installDir, staleTrash);
+                Directory.CreateDirectory(installDir);
+
+                // Deploy _internal before moving the EXE so browsers or users never launch an EXE with an incomplete runtime.
+                string targetInternal = Path.Combine(installDir, "_internal");
+                MoveOrCopyDirectory(stagedInternal, targetInternal);
+                foreach (string entry in Directory.GetDirectories(stageDir))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (!string.Equals(name, "_internal", StringComparison.OrdinalIgnoreCase))
+                        MoveOrCopyDirectory(entry, Path.Combine(installDir, name));
+                }
+                foreach (string file in Directory.GetFiles(stageDir))
+                {
+                    string name = Path.GetFileName(file);
+                    if (!string.Equals(name, Program.EXE_NAME, StringComparison.OrdinalIgnoreCase))
+                        MoveOrCopyFile(file, Path.Combine(installDir, name));
+                }
+
                 SetProgress(80, "Installing browser extensions & icons...");
                 installedExePath = Path.Combine(installDir, Program.EXE_NAME);
+                MoveOrCopyFile(stagedExe, installedExePath);
                 if (!File.Exists(installedExePath))
                     throw new FileNotFoundException("Extracted executable not found", installedExePath);
 
@@ -1023,6 +1098,7 @@ namespace PollyITSetup
             finally
             {
                 try { if (File.Exists(tmpArchive)) File.Delete(tmpArchive); } catch { }
+                try { if (Directory.Exists(stageDir)) Directory.Delete(stageDir, true); } catch { }
                 foreach (string trash in staleTrash)
                 {
                     try

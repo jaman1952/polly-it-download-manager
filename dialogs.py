@@ -243,10 +243,45 @@ class AddUrlDialog(tk.Toplevel):
             self.dir_var.set(get_category_save_dir(cat, self.settings))
 
     def _browse_dir(self) -> None:
-        chosen = filedialog.askdirectory(initialdir=self.dir_var.get() or os.path.expanduser("~"))
+        start_dir = self.dir_var.get().strip() or os.path.expanduser("~")
+        while start_dir and not os.path.isdir(start_dir):
+            parent_d = os.path.dirname(start_dir)
+            if parent_d == start_dir:
+                start_dir = os.path.expanduser("~")
+                break
+            start_dir = parent_d
+        cur_name = self.name_var.get().strip() or self._probed_info.get("filename") or "downloaded_file"
+        ext = Path(cur_name).suffix
+        filetypes = (
+            [(f"{ext.lstrip('.').upper()} files", f"*{ext}"), ("All files", "*.*")]
+            if ext
+            else [("All files", "*.*")]
+        )
+        chosen = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save As",
+            initialdir=start_dir or os.path.expanduser("~"),
+            initialfile=cur_name,
+            defaultextension=ext or "",
+            filetypes=filetypes,
+            confirmoverwrite=False,
+        )
         if chosen:
-            self._dir_manually_edited = True
-            self.dir_var.set(chosen)
+            chosen_dir = os.path.dirname(chosen)
+            chosen_name = os.path.basename(chosen)
+            if chosen_dir:
+                self._dir_manually_edited = True
+                self.dir_var.set(chosen_dir)
+            if chosen_name:
+                if chosen_name != cur_name:
+                    self._name_manually_edited = True
+                self.name_var.set(chosen_name)
+            self.info_label.config(
+                text=self._format_info_line(
+                    int(self._probed_info.get("total_size") or 0),
+                    self._probed_info.get("supports_range"),
+                )
+            )
 
     def _start_probe(self) -> None:
         url = self.url_var.get().strip()

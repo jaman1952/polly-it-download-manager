@@ -144,7 +144,7 @@
     }
   } catch {}
   refreshConfig();
-  setInterval(refreshConfig, 8000);
+  setInterval(refreshConfig, 30000);
 
   window.addEventListener("message", (ev) => {
     try {
@@ -930,7 +930,13 @@
         positionBar();
         warmup();
       },
-      scheduleHide: () => scheduleHide(900)
+      scheduleHide: () => scheduleHide(900),
+      resetOnNav: () => {
+        dismissed = false;
+        lastValidInfo = null;
+        closeDropdown();
+        setTimeout(warmup, 150);
+      }
     });
 
     closeBtn.addEventListener("click", (e) => {
@@ -1100,25 +1106,27 @@
       };
       loadFormats();
     });
-
-    // Reset & pre-warm on SPA navigation
-    const handleSpaNav = () => {
-      if (window.location.href !== lastPageUrl) {
-        lastPageUrl = window.location.href;
-        dismissed = false;
-        closeDropdown();
-        setTimeout(warmup, 150);
-      }
-    };
-    window.addEventListener("yt-navigate-finish", handleSpaNav);
-    setInterval(handleSpaNav, 800);
   }
 
   const trackedPlayers = [];
+  const handleGlobalSpaNav = () => {
+    if (window.location.href !== lastPageUrl) {
+      lastPageUrl = window.location.href;
+      closeDropdown();
+      for (let i = trackedPlayers.length - 1; i >= 0; i--) {
+        if (trackedPlayers[i].resetOnNav) trackedPlayers[i].resetOnNav();
+      }
+    }
+  };
+  window.addEventListener("yt-navigate-finish", handleGlobalSpaNav);
+  window.addEventListener("popstate", handleGlobalSpaNav);
+  setInterval(handleGlobalSpaNav, 1500);
+
   let lastHoverCheck = 0;
   document.addEventListener("mousemove", (e) => {
+    if (document.hidden || trackedPlayers.length === 0) return;
     const now = Date.now();
-    if (now - lastHoverCheck < 120) return;
+    if (now - lastHoverCheck < 140) return;
     lastHoverCheck = now;
     const x = e.clientX;
     const y = e.clientY;
@@ -1142,22 +1150,53 @@
   }, { passive: true });
 
   const observedShadows = new WeakSet();
-  function walkAndScanMedia(root) {
-    if (!root || !root.querySelectorAll) return;
-    root.querySelectorAll("video, audio").forEach(createVideoBar);
-    root.querySelectorAll("*").forEach((el) => {
-      if (el.shadowRoot && !observedShadows.has(el.shadowRoot)) {
-        observedShadows.add(el.shadowRoot);
-        try {
-          mediaObserver.observe(el.shadowRoot, { childList: true, subtree: true });
-        } catch {}
-        walkAndScanMedia(el.shadowRoot);
-      }
-    });
+  const pendingRoots = new Set();
+  let scanFlushTimer = null;
+
+  function checkElementMediaAndShadow(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (node.classList && node.classList.contains("polly-dl-bar")) return;
+    if (node.tagName === "VIDEO" || node.tagName === "AUDIO") {
+      createVideoBar(node);
+    } else if (node.querySelectorAll) {
+      node.querySelectorAll("video, audio").forEach(createVideoBar);
+    }
+    if (node.shadowRoot && !observedShadows.has(node.shadowRoot)) {
+      observedShadows.add(node.shadowRoot);
+      try {
+        mediaObserver.observe(node.shadowRoot, { childList: true, subtree: true });
+      } catch {}
+      walkInitial(node.shadowRoot);
+    }
   }
 
-  function scanMedia() {
-    walkAndScanMedia(document);
+  function walkInitial(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll("video, audio").forEach(createVideoBar);
+    try {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let el = walker.nextNode();
+      while (el) {
+        if (el.shadowRoot && !observedShadows.has(el.shadowRoot)) {
+          observedShadows.add(el.shadowRoot);
+          try {
+            mediaObserver.observe(el.shadowRoot, { childList: true, subtree: true });
+          } catch {}
+          walkInitial(el.shadowRoot);
+        }
+        el = walker.nextNode();
+      }
+    } catch {}
+  }
+
+  function flushPendingMediaScans() {
+    scanFlushTimer = null;
+    if (pendingRoots.size === 0) return;
+    const nodes = Array.from(pendingRoots);
+    pendingRoots.clear();
+    for (let i = 0; i < nodes.length; i++) {
+      checkElementMediaAndShadow(nodes[i]);
+    }
   }
 
   let lastHoverCardHref = "";
@@ -1165,7 +1204,7 @@
   if (/youtube\.com/i.test(window.location.hostname || "")) {
     document.addEventListener("pointerover", (e) => {
       const now = Date.now();
-      if (now - lastCardWarmTime < 250) return;
+      if (now - lastCardWarmTime < 350) return;
       const t = e.target;
       const card = t && t.closest && t.closest("ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer");
       if (!card) return;
@@ -1178,8 +1217,24 @@
     }, { passive: true });
   }
 
-  const mediaObserver = new MutationObserver(scanMedia);
-  scanMedia();
+  const mediaObserver = new MutationObserver((mutations) => {
+    let added = false;
+    for (let i = 0; i < mutations.length; i++) {
+      const addedNodes = mutations[i].addedNodes;
+      if (!addedNodes || !addedNodes.length) continue;
+      for (let j = 0; j < addedNodes.length; j++) {
+        const n = addedNodes[j];
+        if (n && n.nodeType === 1 && !(n.classList && n.classList.contains("polly-dl-bar"))) {
+          pendingRoots.add(n);
+          added = true;
+        }
+      }
+    }
+    if (added && !scanFlushTimer) {
+      scanFlushTimer = setTimeout(flushPendingMediaScans, 280);
+    }
+  });
+  walkInitial(document);
   if (document.documentElement) {
     mediaObserver.observe(document.documentElement, { childList: true, subtree: true });
   }

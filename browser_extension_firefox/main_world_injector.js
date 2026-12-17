@@ -26,7 +26,7 @@
     } catch {}
   }
   syncCfgFromBg();
-  setInterval(syncCfgFromBg, 8000);
+  setInterval(syncCfgFromBg, 30000);
 
   window.addEventListener("message", (ev) => {
     const d = ev && ev.data;

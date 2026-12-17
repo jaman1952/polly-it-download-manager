@@ -111,6 +111,80 @@ document.getElementById("showAppBtn").addEventListener("click", () => {
 });
 
 const sheetPdfBtn = document.getElementById("sheetPdfBtn");
+const mediaBox = document.getElementById("mediaBox");
+const mediaList = document.getElementById("mediaList");
+
+function formatBytesShort(b) {
+  const n = Number(b || 0);
+  if (!n || n <= 0) return "";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.round(n / 1024)} KB`;
+}
+
+async function loadDetectedTabMedia() {
+  if (!mediaBox || !mediaList || !chrome.tabs || !chrome.tabs.query) return;
+  try {
+    const [tab] = await new Promise((r) => chrome.tabs.query({ active: true, currentWindow: true }, (l) => r(l || [])));
+    if (!tab || typeof tab.id !== "number") return;
+    const sniffRes = await new Promise((r) => {
+      chrome.runtime.sendMessage({ type: "POLLY_GET_TAB_MEDIA", tabId: tab.id }, (resp) => {
+        if (chrome.runtime.lastError) r({ streams: [] });
+        else r(resp || { streams: [] });
+      });
+    });
+    const streams = Array.isArray(sniffRes?.streams) ? sniffRes.streams.slice(0, 6) : [];
+    if (streams.length === 0) {
+      mediaBox.style.display = "none";
+      return;
+    }
+    mediaList.innerHTML = "";
+    const pageTitle = (tab.title || "video").replace(/[<>:"/\\|?*]+/g, "_").trim() || "video";
+    streams.forEach((st, idx) => {
+      const row = document.createElement("div");
+      row.className = "dl-item";
+      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;border-top:1px solid #f1f5f9;";
+      const meta = document.createElement("div");
+      meta.style.cssText = "min-width:0;flex:1;";
+      const nameEl = document.createElement("div");
+      nameEl.className = "dl-name";
+      const label = st.cd_filename || `${pageTitle}${streams.length > 1 ? `_${idx + 1}` : ""}.${st.is_manifest ? "mp4" : "mp4"}`;
+      nameEl.textContent = label;
+      const subEl = document.createElement("div");
+      subEl.className = "dl-meta";
+      const sz = formatBytesShort(st.clen);
+      subEl.textContent = `${st.is_manifest ? "HLS/DASH" : (st.mime || "Stream")}${sz ? ` • ${sz}` : ""}`;
+      meta.appendChild(nameEl);
+      meta.appendChild(subEl);
+
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn-primary";
+      dlBtn.textContent = "⬇";
+      dlBtn.style.cssText = "width:auto;padding:4px 9px;margin:0;flex-shrink:0;";
+      dlBtn.addEventListener("click", () => {
+        chrome.runtime.sendMessage({
+          type: "POLLY_SEND_URL",
+          payload: {
+            url: st.url,
+            filename: label,
+            format_spec: st.is_manifest ? "__YTDLP__" : "__HTTP__",
+            referrer: tab.url || "",
+            start_now: true
+          }
+        }, (resp) => {
+          msgEl.textContent = resp?.ok ? "Media sent to Polly IT!" : "Start Polly IT app first.";
+        });
+      });
+      row.appendChild(meta);
+      row.appendChild(dlBtn);
+      mediaList.appendChild(row);
+    });
+    mediaBox.style.display = "block";
+  } catch {}
+}
+loadDetectedTabMedia();
+
 if (sheetPdfBtn && chrome.tabs && chrome.tabs.query) {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];

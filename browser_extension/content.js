@@ -514,9 +514,8 @@
     const targetUrl = info.targetUrl || window.location.href;
     const richTitle = detectRichPageTitle(mediaEl);
     const cacheKey = getCanonicalCacheKey(info, richTitle);
-    const isDynamicStreamPage = Boolean(info.blobUrl) || (
-      targetUrl === window.location.href && !/youtube\.com|youtu\.be/i.test(window.location.hostname || "")
-    );
+    const isYtTarget = Boolean(getYouTubeVideoId(targetUrl));
+    const isDynamicStreamPage = Boolean(info.blobUrl) || !isYtTarget;
 
     if (!chrome.runtime || !chrome.runtime.id) {
       if (callback) callback({ ok: false, invalidated: true, data: null });
@@ -529,11 +528,18 @@
         return;
       }
     }
-    if (inflightFetches.has(cacheKey)) {
+    // Only coalesce inflight lookups for YouTube or warmup-to-warmup calls; active user clicks on
+    // generic streaming pages should always fetch the latest sniffed streams immediately.
+    if (inflightFetches.has(cacheKey) && (isYtTarget || !callback)) {
       if (callback) inflightFetches.get(cacheKey).push(callback);
       return;
     }
-    inflightFetches.set(cacheKey, callback ? [callback] : []);
+    if (!inflightFetches.has(cacheKey)) {
+      inflightFetches.set(cacheKey, []);
+    }
+    if (callback) {
+      inflightFetches.get(cacheKey).push(callback);
+    }
     let settled = false;
     const finish = (resp) => {
       if (settled) return;
@@ -561,7 +567,8 @@
           pageTitle: richTitle || document.title || "",
           mediaSrc: info.mediaSrc || "",
           blobMeta,
-          pageData
+          pageData,
+          isWarmup: !callback
         }, (resp) => {
           clearTimeout(timer);
           if (chrome.runtime.lastError) {
@@ -939,8 +946,17 @@
       warmup();
     });
     mediaEl.addEventListener("mouseleave", () => scheduleHide(1200));
-    mediaEl.addEventListener("playing", () => { positionBar(); });
-    mediaEl.addEventListener("loadedmetadata", () => { lastValidInfo = null; positionBar(); setTimeout(warmup, 250); });
+    mediaEl.addEventListener("playing", () => { lastValidInfo = null; positionBar(); });
+    mediaEl.addEventListener("loadstart", () => { lastValidInfo = null; });
+    mediaEl.addEventListener("loadeddata", () => { lastValidInfo = null; positionBar(); setTimeout(warmup, 200); });
+    mediaEl.addEventListener("canplay", () => { lastValidInfo = null; positionBar(); });
+    mediaEl.addEventListener("loadedmetadata", () => { lastValidInfo = null; positionBar(); setTimeout(warmup, 200); });
+    try {
+      new MutationObserver(() => {
+        lastValidInfo = null;
+        positionBar();
+      }).observe(mediaEl, { attributes: true, attributeFilter: ["src"] });
+    } catch {}
     wrap.addEventListener("mouseenter", () => {
       wrapHovered = true;
       clearTimeout(hideTimer);
@@ -965,15 +981,18 @@
       }
 
       const rect = wrap.getBoundingClientRect();
-      const menuW = Math.min(440, Math.max(320, window.innerWidth - 20));
+      const menuW = Math.min(440, Math.max(300, window.innerWidth - 20));
+      const topY = Math.min(Math.max(8, window.innerHeight - 160), rect.bottom + 4);
+      const maxH = Math.max(120, Math.min(360, window.innerHeight - topY - 12));
       const menu = document.createElement("div");
       menu.style.cssText = [
         "position: fixed",
-        `top: ${Math.min(window.innerHeight - 120, rect.bottom + 4)}px`,
+        `top: ${topY}px`,
         `left: ${Math.max(8, Math.min(window.innerWidth - menuW - 10, rect.right - menuW))}px`,
         `width: ${menuW}px`,
+        `max-height: ${maxH}px`,
         "box-sizing: border-box",
-        "overflow: hidden",
+        "overflow-y: auto",
         "background: #ffffff",
         "border: 1px solid #cbd5e1",
         "border-radius: 8px",

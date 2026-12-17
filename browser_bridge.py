@@ -255,6 +255,7 @@ class BrowserBridgeServer:
                         page_title=str(data.get("page_title") or ""),
                         media_src=media_src,
                         blob_meta=data.get("blob_meta"),
+                        is_warmup=bool(data.get("is_warmup")),
                     )
                     self._send_json(200, info)
                 elif self.path == "/api/add":

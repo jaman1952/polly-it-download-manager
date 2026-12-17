@@ -1298,13 +1298,16 @@ def _best_url_media_title(url: str, cd_filename: str = "", preferred_title: str 
     path_parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
     if path_parts:
         leaf = _sanitize_filename(path_parts[-1])
+        leaf_sfx = Path(leaf).suffix.lower()
         leaf_stem = Path(leaf).stem
-        if not _is_generic_media_stem(leaf_stem):
+        is_media_leaf = leaf_sfx in (_DIRECT_MEDIA_EXTS + _STREAM_MANIFEST_EXTS)
+        is_opaque_id = bool(re.fullmatch(r"[0-9a-f]{12,}|[A-Za-z0-9_-]{20,}", leaf_stem)) and " " not in leaf_stem
+        if not _is_generic_media_stem(leaf_stem) and (is_media_leaf or not is_opaque_id) and is_media_leaf:
             return leaf_stem, True
-        # Check meaningful parent folder name when leaf is generic (e.g. /Tip Toe-S1E1-1080P/master.m3u8)
+        # Check meaningful parent folder name when leaf is generic or an opaque CDN token
         for parent in reversed(path_parts[:-1]):
             p_clean = _sanitize_filename(parent)
-            if not _is_generic_media_stem(p_clean):
+            if not _is_generic_media_stem(p_clean) and not re.fullmatch(r"[0-9a-f]{12,}|[A-Za-z0-9_-]{20,}|resource|media|video|videos|stream|files?|assets?", p_clean, re.I):
                 return p_clean, False
 
     if preferred_title:
@@ -1390,13 +1393,16 @@ def _probe_direct_media_option(
     cand_url: str,
     referer: str = "",
     preferred_title: str = "",
+    allow_opaque_media: bool = False,
 ) -> tuple[str, dict | None, bool]:
     """Probe a candidate HTTP(S) URL; return (clean_title, option_dict, is_explicit) for direct media or HLS/DASH."""
     if not cand_url.startswith(("http://", "https://")):
         return "", None, False
-    path_lower = urllib.parse.urlparse(cand_url).path.lower()
+    parsed_cand = urllib.parse.urlparse(cand_url)
+    path_lower = parsed_cand.path.lower()
+    pq_lower = (path_lower + "?" + parsed_cand.query).lower()
     ext_match = Path(path_lower).suffix
-    if path_lower.endswith(_STREAM_MANIFEST_EXTS):
+    if path_lower.endswith(_STREAM_MANIFEST_EXTS) or ".m3u8" in pq_lower or ".mpd" in pq_lower:
         title, is_explicit = _best_url_media_title(cand_url, preferred_title=preferred_title)
         return title, {
             "label": "MP4 • HLS/DASH Stream",
@@ -1431,8 +1437,17 @@ def _probe_direct_media_option(
         }, is_explicit
 
     is_media_ct = ctype.startswith(("video/", "audio/"))
-    is_oct_media = (ctype == "application/octet-stream" or not ctype) and ext_match in _DIRECT_MEDIA_EXTS
-    if not (is_media_ct or is_oct_media or (ext_match in _DIRECT_MEDIA_EXTS and not ctype.startswith("text/"))):
+    is_oct_ct = ctype in ("application/octet-stream", "binary/octet-stream", "")
+    is_non_media_ct = ctype.startswith(("text/", "image/")) or any(
+        tok in ctype for tok in ("json", "javascript", "ecmascript", "html", "xml", "pdf", "zip", "font")
+    )
+    is_oct_media = is_oct_ct and (
+        ext_match in _DIRECT_MEDIA_EXTS
+        or allow_opaque_media
+        or int(info.get("total_size") or 0) >= 65536
+        or bool(info.get("has_content_disposition"))
+    )
+    if not (is_media_ct or is_oct_media or (ext_match in _DIRECT_MEDIA_EXTS and not is_non_media_ct)):
         return "", None, False
 
     ext_clean = _media_ext_from_url_or_mime(cand_url, ctype) or ext_match.lstrip(".") or "mp4"
@@ -1468,6 +1483,7 @@ def get_video_formats(
     page_title: str = "",
     media_src: str = "",
     blob_meta: dict | None = None,
+    is_warmup: bool = False,
 ) -> dict:
     """Return video title and IDM-style quality choices using yt-dlp, browser media data, or CDN probes."""
     now = time.monotonic()
@@ -1513,10 +1529,19 @@ def get_video_formats(
             cand_clean = (cand or "").strip()
             if not cand_clean or cand_clean in seen_direct:
                 continue
+            if (
+                is_warmup
+                and cand_clean != (media_src or "").strip()
+                and page_url
+                and cand_clean == page_url.strip()
+                and not Path(urllib.parse.urlparse(cand_clean).path.lower()).suffix in (_DIRECT_MEDIA_EXTS + _STREAM_MANIFEST_EXTS)
+            ):
+                continue
             t_cand, opt_cand, is_exp = _probe_direct_media_option(
                 cand_clean,
                 referer=page_url or url,
                 preferred_title=clean_page_title,
+                allow_opaque_media=(cand_clean == (media_src or "").strip()),
             )
             if opt_cand:
                 seen_direct.add(cand_clean)
@@ -1560,6 +1585,8 @@ def get_video_formats(
                 with _VIDEO_FORMAT_LOCK:
                     _VIDEO_FORMAT_CACHE[url] = (time.monotonic(), res)
             return res
+        if is_warmup:
+            return {"title": resolved_title, "options": []}
 
     # Show full HD/4K/MP3 formats always; ensure_ffmpeg() auto-fetches ffmpeg on first HD merge.
     has_ffmpeg = True
@@ -1614,7 +1641,7 @@ def get_video_formats(
         _apply_ytdlp_runtime_opts(ydl_opts)
 
         info = _resolve_and_cache_ytdlp_info(
-            url, ydl_opts, need_video_heights=is_yt_or_known, max_seconds=15.0
+            url, ydl_opts, need_video_heights=is_yt_or_known, max_seconds=15.0 if is_yt_or_known else 8.0
         )
         title = _sanitize_filename(info.get("title") or clean_page_title or "video")
         duration = float(info.get("duration") or 0)

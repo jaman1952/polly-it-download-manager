@@ -333,18 +333,34 @@ function parseContentDisposition(cd) {
           }
           const totalLen = crTotal > 0 ? crTotal : clen;
           const pathLower = (u.pathname || "").toLowerCase();
+          const searchLower = (u.search || "").toLowerCase();
+          const isBlockedCt =
+            ctype.startsWith("text/") ||
+            ctype.startsWith("image/") ||
+            ctype.includes("json") ||
+            ctype.includes("javascript") ||
+            ctype.includes("ecmascript") ||
+            ctype.includes("html") ||
+            ctype.includes("css") ||
+            ctype.includes("pdf") ||
+            ctype.includes("zip");
           const isManifest = (
             pathLower.endsWith(".m3u8") ||
             pathLower.endsWith(".mpd") ||
             ctype.includes("mpegurl") ||
-            ctype.includes("dash+xml")
+            ctype.includes("dash+xml") ||
+            ((pathLower.includes(".m3u8") || pathLower.includes(".mpd") || searchLower.includes(".m3u8") || searchLower.includes(".mpd")) && !isBlockedCt)
           );
           const isMediaCt = ctype.startsWith("video/") || ctype.startsWith("audio/");
           const isMediaExt = /\.(mp4|m4v|webm|mov|mkv|flv|mp3|m4a|ogg|opus|aac|wav)$/i.test(pathLower);
-          const isBlockedCt = ctype.startsWith("text/") || ctype.startsWith("image/") || ctype.includes("json");
-          if (!isManifest && !isMediaCt && !(isMediaExt && !isBlockedCt)) return;
+          const isPlayerMediaReq = details.type === "media" && !isBlockedCt && (totalLen === 0 || totalLen >= 16384);
+          const isOctStream =
+            (ctype === "application/octet-stream" || ctype === "binary/octet-stream" || !ctype) &&
+            (totalLen >= 262144 || Boolean(cdFilename)) &&
+            !isNonDownloadableSystemUrl(details.url);
+          if (!isManifest && !isMediaCt && !(isMediaExt && !isBlockedCt) && !isPlayerMediaReq && !isOctStream) return;
           if (!isManifest && totalLen > 0 && totalLen < 12288) return;
-          if (!isManifest && /\.(ts|m4s)$/i.test(pathLower) && !isMediaCt) return;
+          if (!isManifest && /\.(ts|m4s|vtt|srt)$/i.test(pathLower) && !isMediaCt) return;
 
           let mMap = mediaByTab.get(details.tabId);
           if (!mMap) {
@@ -366,7 +382,7 @@ function parseContentDisposition(cd) {
           }
         } catch {}
       },
-      { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "other"] },
+      { urls: ["<all_urls>"], types: ["media", "xmlhttprequest", "sub_frame", "object", "other"] },
       ["responseHeaders"]
     );
   }
@@ -1799,6 +1815,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false }));
     return true;
   }
+  if (msg.type === "POLLY_GET_TAB_MEDIA") {
+    const tId = typeof msg.tabId === "number" ? msg.tabId : (_sender?.tab?.id ?? -1);
+    const sniffed = getSniffedStreamsObject(tId);
+    sendResponse({ ok: true, streams: Array.isArray(sniffed?._media) ? sniffed._media : [] });
+    return false;
+  }
   if (msg.type === "POLLY_GET_FORMATS") {
     const tabId = _sender?.tab?.id ?? -1;
     const sniffed = getSniffedStreamsObject(tabId);
@@ -1837,7 +1859,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             blob_meta: msg.blobMeta || null,
             page_data: msg.pageData || null,
             sniffed_streams: sniffed,
-            cookies_txt: cookiesTxt
+            cookies_txt: cookiesTxt,
+            is_warmup: Boolean(msg.isWarmup)
           }),
           signal: ctrl.signal
         });

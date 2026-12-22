@@ -935,7 +935,92 @@ const sheetsRespCache = new Map();
 const _sheetTabUrlById = new Map();
 const _sheetTabUrlBySheetId = new Map();
 const _sheetTabIdBySheetId = new Map();
+const _sheetExportParamsBySheetId = new Map();
 let _lastSheetTabUrl = "";
+
+const _ALLOWED_SHEET_EXPORT_KEYS = new Set([
+  "gid", "portrait", "size", "fitw", "fith", "scale",
+  "gridlines", "printtitle", "sheetnames", "pagenumbers", "fzr", "fzc",
+  "top_margin", "bottom_margin", "left_margin", "right_margin",
+  "horizontal_alignment", "vertical_alignment", "r1", "c1", "r2", "c2",
+  "pageorder", "ir", "ic", "repeat_row_headers", "repeat_col_headers"
+]);
+
+function _recordSheetExportParams(url, requestBody) {
+  try {
+    const sid = _extractSheetIdFromUrl(url);
+    if (!sid) return;
+    const params = {};
+    const absorbKV = (k, v) => {
+      const kl = String(k || "").trim().toLowerCase();
+      if (!kl || v === undefined || v === null) return;
+      const vs = String(v).trim();
+      if (!vs) return;
+      if (_ALLOWED_SHEET_EXPORT_KEYS.has(kl)) {
+        params[kl] = vs;
+      } else if (kl === "print_settings" || kl === "pc" || kl === "exportoptions") {
+        // Google Sheets often sends a JSON array/object string containing gid & layout flags
+        const gm = vs.match(/"gid"\s*:\s*"?([0-9]+)"?/i);
+        if (gm && gm[1] && !params.gid) params.gid = gm[1];
+        const pm = vs.match(/"portrait"\s*:\s*(true|false)/i);
+        if (pm && pm[1] && !params.portrait) params.portrait = pm[1];
+        const fm = vs.match(/"fitw"\s*:\s*(true|false)/i);
+        if (fm && fm[1] && !params.fitw) params.fitw = fm[1];
+      }
+    };
+    const u = new URL(url);
+    for (const [k, v] of u.searchParams.entries()) absorbKV(k, v);
+    if (requestBody) {
+      if (requestBody.formData && typeof requestBody.formData === "object") {
+        for (const [k, arr] of Object.entries(requestBody.formData)) {
+          if (Array.isArray(arr) && arr.length > 0) absorbKV(k, arr[0]);
+        }
+      }
+      if (Array.isArray(requestBody.raw) && requestBody.raw.length > 0 && typeof TextDecoder !== "undefined") {
+        const parts = [];
+        for (const chunk of requestBody.raw) {
+          if (chunk && chunk.bytes) {
+            try { parts.push(new TextDecoder("utf-8").decode(new Uint8Array(chunk.bytes))); } catch {}
+          }
+        }
+        const rawStr = parts.join("");
+        if (rawStr) {
+          if (rawStr.includes("=")) {
+            try {
+              const sp = new URLSearchParams(rawStr);
+              for (const [k, v] of sp.entries()) absorbKV(k, v);
+            } catch {}
+          }
+          const gm = rawStr.match(/(?:^|[&?"'{\s,])gid["']?\s*[:=]\s*["']?([0-9]{1,12})/i);
+          if (gm && gm[1] && !params.gid) params.gid = gm[1];
+        }
+      }
+    }
+    if (Object.keys(params).length > 0) {
+      const prev = _sheetExportParamsBySheetId.get(sid);
+      const merged = (prev && Date.now() - prev.ts < 120000) ? { ...prev.params, ...params } : params;
+      _sheetExportParamsBySheetId.set(sid, { params: merged, ts: Date.now() });
+    }
+  } catch {}
+}
+
+try {
+  if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
+    chrome.webRequest.onBeforeRequest.addListener(
+      (details) => {
+        if (!details || !details.url) return;
+        _recordSheetExportParams(details.url, details.requestBody);
+      },
+      {
+        urls: [
+          "https://docs.google.com/spreadsheets/d/*/pdf*",
+          "https://docs.google.com/spreadsheets/d/*/export*"
+        ]
+      },
+      ["requestBody"]
+    );
+  }
+} catch {}
 
 function _isSheetUrl(url) {
   return /^https:\/\/docs\.google\.com\/spreadsheets\/d\//i.test(url || "");
@@ -1298,8 +1383,32 @@ async function prepareGoogleSheetHandoff(url, referrer, fallbackFilename = "", t
         if (domInfo.sheetName) sheetName = String(domInfo.sheetName).trim();
         if (domInfo.href) refUrl = domInfo.href;
       }
+      const capEntry = _sheetExportParamsBySheetId.get(parsedSheet.sheetId);
+      const capParams = (capEntry && Date.now() - capEntry.ts < 120000) ? capEntry.params : null;
+      if (!gid && capParams && capParams.gid) gid = String(capParams.gid);
       if (gid) {
-        targetUrl = `https://docs.google.com/spreadsheets/d/${parsedSheet.sheetId}/export?format=pdf&gid=${encodeURIComponent(gid)}&portrait=true&fitw=true&size=A4&sheetnames=false&printtitle=false&pagenumbers=false&gridlines=false&fzr=false`;
+        const exportU = new URL(`https://docs.google.com/spreadsheets/d/${parsedSheet.sheetId}/export`);
+        exportU.searchParams.set("format", "pdf");
+        exportU.searchParams.set("gid", gid);
+        if (capParams && Object.keys(capParams).length > 0) {
+          for (const [k, v] of Object.entries(capParams)) {
+            if (k === "gid") continue;
+            exportU.searchParams.set(k, v);
+          }
+          if (!capParams.portrait) exportU.searchParams.set("portrait", "true");
+          if (!capParams.fitw && !capParams.scale) exportU.searchParams.set("fitw", "true");
+          if (!capParams.size) exportU.searchParams.set("size", "A4");
+        } else {
+          exportU.searchParams.set("portrait", "true");
+          exportU.searchParams.set("fitw", "true");
+          exportU.searchParams.set("size", "A4");
+          exportU.searchParams.set("sheetnames", "false");
+          exportU.searchParams.set("printtitle", "false");
+          exportU.searchParams.set("pagenumbers", "false");
+          exportU.searchParams.set("gridlines", "false");
+          exportU.searchParams.set("fzr", "false");
+        }
+        targetUrl = exportU.toString();
         fname = sheetName && looksLikeWorkbookPdfName(fname) && fname.toLowerCase().endsWith(".pdf")
           ? `${fname.replace(/\.pdf$/i, "")} - ${sheetName}.pdf`
           : (fname && fname.toLowerCase().endsWith(".pdf") ? fname : "export.pdf");

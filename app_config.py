@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Polly IT Download Manager"
-APP_VERSION = "2.1.19"
+APP_VERSION = "2.1.20"
 GITHUB_REPO = "jaman1952/polly-it-download-manager"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_WEB = f"https://github.com/{GITHUB_REPO}/releases"

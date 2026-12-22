@@ -119,6 +119,22 @@
           }
           return false;
         }
+        if (msg?.type === "POLLY_GET_ACTIVE_SHEET_INFO") {
+          let gid = "";
+          let sheetName = "";
+          try {
+            const u = new URL(window.location.href);
+            if (u.hash) {
+              const hm = u.hash.match(/gid=([0-9]+)/);
+              if (hm) gid = hm[1];
+            }
+            if (!gid) gid = u.searchParams.get("gid") || "";
+            const tabEl = document.querySelector(".docs-sheet-active-tab .docs-sheet-tab-name, [aria-selected='true'].docs-sheet-tab .docs-sheet-tab-name");
+            if (tabEl && tabEl.textContent) sheetName = tabEl.textContent.trim();
+          } catch {}
+          sendResponse({ ok: true, href: window.location.href, gid, sheetName });
+          return false;
+        }
         if (msg?.type === "POLLY_READ_BLOB_IN_TAB" && msg.url) {
           const reqId = `rb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
           let settled = false;

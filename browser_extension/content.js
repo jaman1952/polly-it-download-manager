@@ -129,8 +129,32 @@
               if (hm) gid = hm[1];
             }
             if (!gid) gid = u.searchParams.get("gid") || "";
-            const tabEl = document.querySelector(".docs-sheet-active-tab .docs-sheet-tab-name, [aria-selected='true'].docs-sheet-tab .docs-sheet-tab-name");
+            const tabEl =
+              document.querySelector(".docs-sheet-active-tab .docs-sheet-tab-name") ||
+              document.querySelector(".docs-sheet-tab[aria-selected='true'] .docs-sheet-tab-name") ||
+              document.querySelector("[aria-selected='true'] .docs-sheet-tab-name");
             if (tabEl && tabEl.textContent) sheetName = tabEl.textContent.trim();
+            if (!gid && sheetName) {
+              const escName = sheetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const reBefore = new RegExp(`["']?([0-9]{1,12})["']?\\s*,\\s*\\[\\{\\s*["']1["']\\s*:\\s*\\[\\[0,0,["']${escName}["']`, "i");
+              const reAfter = new RegExp(`["']${escName}["'][^\\n]{0,80}["']?gid["']?\\s*[:=]\\s*["']?([0-9]{1,12})`, "i");
+              const scripts = document.querySelectorAll("script");
+              for (let i = 0; i < scripts.length; i++) {
+                const txt = scripts[i].textContent || "";
+                if (!txt || txt.indexOf(sheetName) === -1) continue;
+                const m = reBefore.exec(txt) || reAfter.exec(txt);
+                if (m && m[1]) { gid = m[1]; break; }
+              }
+            }
+            if (!gid && typeof performance !== "undefined" && performance.getEntriesByType) {
+              const entries = performance.getEntriesByType("resource") || [];
+              for (let i = entries.length - 1; i >= 0; i--) {
+                const name = String((entries[i] && entries[i].name) || "");
+                if (name.indexOf("docs.google.com/spreadsheets") === -1) continue;
+                const gm = name.match(/[?#&]gid=([0-9]+)/i);
+                if (gm && gm[1]) { gid = gm[1]; break; }
+              }
+            }
           } catch {}
           sendResponse({ ok: true, href: window.location.href, gid, sheetName });
           return false;

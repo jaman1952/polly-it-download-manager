@@ -1180,6 +1180,29 @@ function _readActiveSheetDomInline() {
       document.querySelector(".docs-sheet-tab[aria-selected='true'] .docs-sheet-tab-name") ||
       document.querySelector("[aria-selected='true'] .docs-sheet-tab-name");
     if (tabEl && tabEl.textContent) sheetName = tabEl.textContent.trim();
+    if (!gid && sheetName) {
+      // Search inline bootstrap scripts for the active sheet's numeric gid next to its exact tab name
+      const escName = sheetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const reBefore = new RegExp(`["']?([0-9]{1,12})["']?\\s*,\\s*\\[\\{\\s*["']1["']\\s*:\\s*\\[\\[0,0,["']${escName}["']`, "i");
+      const reAfter = new RegExp(`["']${escName}["'][^\\n]{0,80}["']?gid["']?\\s*[:=]\\s*["']?([0-9]{1,12})`, "i");
+      const reId = new RegExp(`\\[(?:0|1|null),\\s*0,\\s*["']([0-9]{1,12})["']\\s*,\\s*\\[\\{[^\\n]{0,60}["']${escName}["']`, "i");
+      const scripts = document.querySelectorAll("script");
+      for (let i = 0; i < scripts.length; i++) {
+        const txt = scripts[i].textContent || "";
+        if (!txt || txt.indexOf(sheetName) === -1) continue;
+        const m = reBefore.exec(txt) || reId.exec(txt) || reAfter.exec(txt);
+        if (m && m[1]) { gid = m[1]; break; }
+      }
+    }
+    if (!gid && typeof performance !== "undefined" && performance.getEntriesByType) {
+      const entries = performance.getEntriesByType("resource") || [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const name = String((entries[i] && entries[i].name) || "");
+        if (name.indexOf("docs.google.com/spreadsheets") === -1) continue;
+        const gm = name.match(/[?#&]gid=([0-9]+)/i);
+        if (gm && gm[1]) { gid = gm[1]; break; }
+      }
+    }
   } catch {}
   return { ok: true, href: window.location.href, gid, sheetName };
 }
@@ -1276,7 +1299,7 @@ async function prepareGoogleSheetHandoff(url, referrer, fallbackFilename = "", t
         if (domInfo.href) refUrl = domInfo.href;
       }
       if (gid) {
-        targetUrl = `https://docs.google.com/spreadsheets/d/${parsedSheet.sheetId}/export?format=pdf&gid=${encodeURIComponent(gid)}`;
+        targetUrl = `https://docs.google.com/spreadsheets/d/${parsedSheet.sheetId}/export?format=pdf&gid=${encodeURIComponent(gid)}&portrait=true&fitw=true&size=A4&sheetnames=false&printtitle=false&pagenumbers=false&gridlines=false&fzr=false`;
         fname = sheetName && looksLikeWorkbookPdfName(fname) && fname.toLowerCase().endsWith(".pdf")
           ? `${fname.replace(/\.pdf$/i, "")} - ${sheetName}.pdf`
           : (fname && fname.toLowerCase().endsWith(".pdf") ? fname : "export.pdf");

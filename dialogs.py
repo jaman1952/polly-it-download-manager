@@ -326,9 +326,12 @@ class AddUrlDialog(tk.Toplevel):
         cur_name = self.name_var.get().strip()
         cur_stem = Path(cur_name).stem if cur_name else ""
         probed_stem = Path(fname).stem
+        cur_is_sheet_pdf = bool(re.search(r" - .+\.pdf$", cur_name, re.I))
+        probed_is_workbook_pdf = bool(re.search(r"\.(?:xlsx?|xls|ods|csv)\.pdf$", fname, re.I))
         should_use_server = (
             not self._name_manually_edited
             and bool(fname)
+            and not (cur_is_sheet_pdf and (probed_is_workbook_pdf or " - " not in fname))
             and (
                 not cur_name
                 or _is_generic_media_stem(cur_stem)

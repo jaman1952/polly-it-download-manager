@@ -1347,7 +1347,7 @@ async function prepareGoogleSheetHandoff(url, referrer, fallbackFilename = "", t
   if (/^https:\/\/doc-[^/]+-sheets\.googleusercontent\.com\/pdf\//i.test(url)) {
     const effTabUrl = tabUrlHint || await resolveActiveGoogleSheetsTabUrl(tabIdHint, url);
     const parsedSheet = buildGoogleSheetPdfExportUrl(effTabUrl);
-    if (parsedSheet && looksLikeWorkbookPdfName(fname)) {
+    if (parsedSheet) {
       let gid = parsedSheet.gid || "";
       let sheetName = "";
       let refUrl = effTabUrl || effReferrer;

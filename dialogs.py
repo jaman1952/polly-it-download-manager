@@ -1063,11 +1063,23 @@ class DownloadCompleteDialog(tk.Toplevel):
 
         self.dont_show_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(frame, text="Don't show this dialog again", variable=self.dont_show_var).pack(anchor="w")
+        self._closing = False
+        self.protocol("WM_DELETE_WINDOW", self._close)
         if parent_visible:
             center_window(self, parent)
         bring_to_front(self, center_on_screen=(not parent_visible), keep_topmost=True)
         # Re-assert top position slightly after ProgressWindow auto-close (700ms)
-        self.after(850, lambda: self.winfo_exists() and bring_to_front(self, center_on_screen=False, keep_topmost=True))
+        self._reassert_id = self.after(850, self._reassert_topmost)
+
+    def _reassert_topmost(self) -> None:
+        self._reassert_id = None
+        if self._closing:
+            return
+        try:
+            if self.winfo_exists():
+                bring_to_front(self, center_on_screen=False, keep_topmost=True)
+        except Exception:
+            pass
 
     def _open_file(self) -> None:
         if os.path.exists(self.item.full_path):
@@ -1094,9 +1106,25 @@ class DownloadCompleteDialog(tk.Toplevel):
         self._close()
 
     def _close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
+        if getattr(self, "_reassert_id", None) is not None:
+            try:
+                self.after_cancel(self._reassert_id)
+            except Exception:
+                pass
+            self._reassert_id = None
+        try:
+            self.attributes("-topmost", False)
+        except Exception:
+            pass
         if self.dont_show_var.get() and self.on_dont_show_again:
             self.on_dont_show_again()
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
 
 def _get_file_type_description(filename: str) -> str:

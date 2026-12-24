@@ -791,7 +791,17 @@ class PollyITDownloadManager(tk.Tk):
                 on_dont_show_again=lambda: self._disable_complete_dialog(),
             )
             if item.id is not None:
-                self.complete_dialogs[item.id] = dlg
+                item_id = item.id
+                self.complete_dialogs[item_id] = dlg
+                dlg.bind(
+                    "<Destroy>",
+                    lambda _e, k=item_id, w=dlg: (
+                        self.complete_dialogs.pop(k, None)
+                        if self.complete_dialogs.get(k) is w
+                        else None
+                    ),
+                    add="+",
+                )
         else:
             if hasattr(self, "tray"):
                 self.tray.show_notification(

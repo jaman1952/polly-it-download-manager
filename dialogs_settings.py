@@ -64,7 +64,7 @@ def center_window(win: tk.Misc, parent: tk.Misc | None = None) -> None:
 
 
 def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False, keep_topmost: bool = False) -> None:
-    """Force a popup dialog to appear on top of Chrome/other windows in the foreground."""
+    """Safely raise a popup dialog on top of Chrome/other windows without blocking input queues."""
     import sys
 
     if center_on_screen:
@@ -74,33 +74,46 @@ def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False, keep_topmos
     win.deiconify()
     win.attributes("-topmost", True)
     win.lift()
-    try:
-        win.focus_force()
-    except Exception:
-        pass
 
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
 
             user32 = ctypes.windll.user32
-            kernel32 = ctypes.windll.kernel32
-            hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
-            fg = user32.GetForegroundWindow()
-            cur_tid = kernel32.GetCurrentThreadId()
-            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(fg_tid, cur_tid, True)
-            HWND_TOPMOST = -1
-            SWP_NOMOVE = 0x0002
+            user32.GetParent.argtypes = [wintypes.HWND]
+            user32.GetParent.restype = wintypes.HWND
+            user32.ShowWindowAsync.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindowAsync.restype = wintypes.BOOL
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+
+            hwnd = user32.GetParent(wintypes.HWND(win.winfo_id())) or wintypes.HWND(win.winfo_id())
+            HWND_TOPMOST = wintypes.HWND(-1)
             SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
             SWP_SHOWWINDOW = 0x0040
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.BringWindowToTop(hwnd)
-            user32.SetForegroundWindow(hwnd)
-            if fg_tid and fg_tid != cur_tid:
-                user32.AttachThreadInput(fg_tid, cur_tid, False)
+            SWP_ASYNCWINDOWPOS = 0x4000
+            # Never call AttachThreadInput across processes (can deadlock Chrome/Edge & Tk dialogs).
+            user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+            user32.SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+            )
         except Exception:
             pass
 
@@ -110,7 +123,6 @@ def bring_to_front(win: tk.Toplevel, center_on_screen: bool = False, keep_topmos
                 try:
                     win.attributes("-topmost", False)
                     win.lift()
-                    win.focus_force()
                 except Exception:
                     pass
 

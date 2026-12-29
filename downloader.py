@@ -475,11 +475,33 @@ _COOKIE_JAR_LOCK = threading.Lock()
 _COOKIE_JAR_CACHE: tuple[str, int, int, list] | None = None
 _MEM_COOKIES_DIGEST: bytes | None = None
 _MEM_COOKIES_LIST: list = []
+_MEM_COOKIES_MAP: dict[tuple[str, str, str], Any] = {}
+
+
+def _load_disk_cookies_list() -> list:
+    """Load persisted Netscape cookies from disk with mtime/size caching."""
+    global _COOKIE_JAR_CACHE
+    import http.cookiejar
+
+    cookiefile = get_browser_cookiefile()
+    if not cookiefile:
+        return []
+    st = os.stat(cookiefile)
+    sig = (cookiefile, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+    with _COOKIE_JAR_LOCK:
+        if _COOKIE_JAR_CACHE and _COOKIE_JAR_CACHE[:3] == sig:
+            return list(_COOKIE_JAR_CACHE[3])
+    jar = http.cookiejar.MozillaCookieJar(cookiefile)
+    jar.load(ignore_discard=True, ignore_expires=True)
+    cookies_list = list(jar)
+    with _COOKIE_JAR_LOCK:
+        _COOKIE_JAR_CACHE = (*sig, cookies_list)
+    return list(cookies_list)
 
 
 def stage_extension_cookies_fast(netscape_text: str) -> None:
-    """Apply Netscape cookies in memory immediately (<1ms) and persist to disk in background."""
-    global _MEM_COOKIES_DIGEST, _MEM_COOKIES_LIST
+    """Merge Netscape cookies in memory immediately (<1ms) and persist to disk in background."""
+    global _MEM_COOKIES_DIGEST, _MEM_COOKIES_LIST, _MEM_COOKIES_MAP
     text = (netscape_text or "").strip()
     if not text:
         return
@@ -492,8 +514,6 @@ def stage_extension_cookies_fast(netscape_text: str) -> None:
             if _MEM_COOKIES_DIGEST == digest:
                 return
             _MEM_COOKIES_DIGEST = digest
-        jar = http.cookiejar.MozillaCookieJar()
-        # Parse Netscape lines cleanly in RAM without touching disk
         lines = text.splitlines()
         parsed: list = []
         for raw_line in lines:
@@ -527,22 +547,33 @@ def stage_extension_cookies_fast(netscape_text: str) -> None:
                 rest={},
                 rfc2109=False,
             )
-            jar.set_cookie(c)
             parsed.append(c)
         if parsed:
             with _COOKIE_JAR_LOCK:
-                _MEM_COOKIES_LIST = parsed
+                need_seed = not _MEM_COOKIES_MAP
+            seed_list = _load_disk_cookies_list() if need_seed else []
+            with _COOKIE_JAR_LOCK:
+                if seed_list and not _MEM_COOKIES_MAP:
+                    for sc in seed_list:
+                        _MEM_COOKIES_MAP[(sc.domain, sc.path or "/", sc.name)] = sc
+                for c in parsed:
+                    key = (c.domain, c.path or "/", c.name)
+                    if key in _MEM_COOKIES_MAP:
+                        del _MEM_COOKIES_MAP[key]
+                    _MEM_COOKIES_MAP[key] = c
+                while len(_MEM_COOKIES_MAP) > 4000:
+                    _MEM_COOKIES_MAP.pop(next(iter(_MEM_COOKIES_MAP)))
+                _MEM_COOKIES_LIST = list(_MEM_COOKIES_MAP.values())
         threading.Thread(target=save_browser_cookies_netscape, args=(text,), daemon=True).start()
     except Exception:
         pass
 
 
 def _load_browser_cookies_into_session(sess: requests.Session) -> None:
-    """Attach synced browser cookies to a requests.Session when available."""
-    global _COOKIE_JAR_CACHE
+    """Attach merged synced browser cookies to a requests.Session when available."""
+    global _MEM_COOKIES_LIST, _MEM_COOKIES_MAP
     try:
         import copy
-        import http.cookiejar
 
         with _COOKIE_JAR_LOCK:
             mem_list = list(_MEM_COOKIES_LIST)
@@ -551,21 +582,14 @@ def _load_browser_cookies_into_session(sess: requests.Session) -> None:
                 sess.cookies.set_cookie(copy.copy(c))
             return
 
-        cookiefile = get_browser_cookiefile()
-        if not cookiefile:
+        cookies_list = _load_disk_cookies_list()
+        if not cookies_list:
             return
-        st = os.stat(cookiefile)
-        sig = (cookiefile, int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
-        cookies_list = None
         with _COOKIE_JAR_LOCK:
-            if _COOKIE_JAR_CACHE and _COOKIE_JAR_CACHE[:3] == sig:
-                cookies_list = _COOKIE_JAR_CACHE[3]
-        if cookies_list is None:
-            jar = http.cookiejar.MozillaCookieJar(cookiefile)
-            jar.load(ignore_discard=True, ignore_expires=True)
-            cookies_list = list(jar)
-            with _COOKIE_JAR_LOCK:
-                _COOKIE_JAR_CACHE = (*sig, cookies_list)
+            if not _MEM_COOKIES_MAP:
+                for sc in cookies_list:
+                    _MEM_COOKIES_MAP[(sc.domain, sc.path or "/", sc.name)] = sc
+                _MEM_COOKIES_LIST = list(_MEM_COOKIES_MAP.values())
         for c in cookies_list:
             sess.cookies.set_cookie(copy.copy(c))
     except Exception:
